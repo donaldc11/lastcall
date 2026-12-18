@@ -1,14 +1,15 @@
 import json
-from datetime import date, datetime, timezone
+from asyncio import sleep
+from datetime import date, datetime, timedelta, timezone
 from time import time
 from uuid import uuid4
 from pydantic.v1 import Field
 from uagents import Context, Model, Protocol
 from uagents_core.contrib.protocols.chat import (
     chat_protocol_spec, ChatAcknowledgement, ChatMessage, TextContent,
-    StartSessionContent, EndSessionContent)
+)
 from models import (HuntRequest, QuoteBatch, StackRequest, DecisionBatch,
-                    ExecuteRequest, ExecutionReport, ApprovalResponse, ListItem, Policy, Quote, Decision)
+                    ExecuteRequest, ExecutionReport, ApprovalRequest, ApprovalResponse, ListItem, Policy, Quote, Decision)
 from peers import peer
 import engines, fixtures, llm
 
@@ -34,6 +35,15 @@ class Session(Model):
     stacked_lock: int | None = None
     phase: int = 0
     pending_ask: str | None = None
+    approval: ApprovalRequest | None = None
+    shown_ask: str | None = None
+    submitted_item: str | None = None
+    submitted_action: str | None = None
+    result: str | None = None
+    receipt_summary: str | None = None
+    scout_quotes: dict[str, dict[str, int]] = Field(default_factory=dict)
+    ranked: dict[str, Decision] = Field(default_factory=dict)
+    execution: ExecutionReport | None = None
 
 
 def _session_key(mission_id: str) -> str:
@@ -102,12 +112,13 @@ async def _hunt_timeout(ctx: Context):
             continue
         _track(ctx, mission_id)
         if not quotes:
-            await ctx.send(st.sender, _reply("No scout quotes arrived. No order was placed; try the mission again."))
+            st.result = "No scout quotes arrived. No order was placed."
+            _save(ctx, st)
             continue
         st.stacked = True
         _save(ctx, st)
         await _stack(ctx, st, quotes)
-        await ctx.send(st.sender, _reply("⏱ Scout timeout — stacking what landed."))
+
 
 
 @chat.on_message(ChatAcknowledgement)
@@ -115,30 +126,153 @@ async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
     pass
 
 
+def _budget(st: Session) -> str:
+    cap = st.policy.budget_cap
+    spent = st.execution.spent if st.execution else 0.0
+    free = max(0.0, cap - spent)
+    reserve = cap * st.policy.reserve_pct
+    return f"Budget: ${spent:.2f} simulated spend, ${free:.2f} left of ${cap:.2f}, including ${reserve:.2f} reserve."
+
+
+def _hold(st: Session) -> str:
+    ask = st.approval
+    if ask is None:
+        return "No pending hold."
+    item = next(i for i in st.items if i.id == ask.item_id)
+    q = ask.decision.quote
+    quoted_day = date.fromisoformat(q.fetched_at[:10]) if q.fetched_at else date.today()
+    fulfillment = (f"pickup {quoted_day.isoformat()}" if q.pickup_today else
+                   f"estimated arrival {(quoted_day + timedelta(days=q.eta_days)).isoformat()}" if q.eta_days is not None else
+                   "arrival unverified")
+    return (f"Gatekeeper hold for {item.recipient}: {item.query}. {q.retailer}, ${ask.decision.true_price:.2f} landed, "
+            f"{fulfillment}, deadline {st.policy.deadline.isoformat()}. Reason: {ask.kind.replace('_', ' ')}. "
+            "Type APPROVE or SKIP. No real money is spent.")
+
+
+def _status(st: Session, trace=True) -> str:
+    lines = []
+    if trace:
+        for role, label in (("price_scout", "Price Scout"), ("local_scout", "Local Scout")):
+            counts = st.scout_quotes.get(role, {})
+            if counts:
+                count_text = ", ".join(f"{i.recipient} {counts[i.id]}" for i in st.items if i.id in counts)
+                lines.append(f"{label} quote counts: {count_text}.")
+            else:
+                lines.append(f"{label}: no quote batches recorded yet.")
+        if st.decisions:
+            for item in st.items:
+                picked = st.ranked.get(item.id)
+                ds = st.decisions.get(item.id, [])
+                if picked:
+                    first_reason = picked.reasons[0] if picked.reasons else "passes the item and deadline gates"
+                    why = first_reason + ("; substitute after rescue" if picked.quote.is_substitute else "")
+                    basis = "source-backed" if picked.quote.live else "fixture"
+                    lines.append(f"Stacker / {item.recipient}: {picked.quote.retailer} ${picked.true_price:.2f}, {picked.status} ({why}; {basis}).")
+                elif ds:
+                    rejected = ds[-1]
+                    why = rejected.reasons[0] if rejected.reasons else rejected.status
+                    lines.append(f"Stacker / {item.recipient}: no eligible pick ({why}).")
+        else:
+            lines.append("Stacker: no result recorded yet.")
+    if st.result:
+        lines.append(st.result)
+    if st.execution:
+        names = {i.id: i.recipient for i in st.items}
+        for receipt in st.execution.purchases:
+            if receipt.state == "receipt":
+                name = names.get(receipt.item_id, receipt.item_id)
+                ref = f"{st.mission_id}-{receipt.item_id}"
+                lines.append(f"Simulated order completed for {name} at {receipt.retailer}: ${receipt.true_price:.2f}. Receipt reference {ref}.")
+        for blocked in st.execution.blocked:
+            if any("skipped by the human" in r for r in blocked.reasons):
+                item = blocked.quote.item_id
+                name = names.get(item, item)
+                lines.append(f"Gatekeeper skipped {name}. No order placed for that item.")
+    if st.submitted_item and (not st.execution or any(a.item_id == st.submitted_item for a in st.execution.asks)):
+        lines.append(f"Gatekeeper has not yet confirmed your {st.submitted_action} decision. Type STATUS again shortly.")
+    elif st.approval:
+        lines.append(_hold(st))
+    elif st.receipt_summary:
+        lines.extend(("No pending hold.", st.receipt_summary))
+    else:
+        lines.append("No approval is ready yet. Type STATUS again shortly.")
+    lines.append(_budget(st))
+    return "\n".join(lines)
+
+
 @chat.on_message(ChatMessage)
 async def on_user(ctx: Context, sender: str, msg: ChatMessage):
-    await ctx.send(sender, ChatAcknowledgement(
-        timestamp=datetime.now(timezone.utc), acknowledged_msg_id=msg.msg_id))
+    ack = ChatAcknowledgement(timestamp=datetime.now(timezone.utc), acknowledged_msg_id=msg.msg_id)
     text = " ".join(part.text for part in msg.content if isinstance(part, TextContent)).strip()
     if not text:
+        await ctx.send(sender, ack)
         return
     current = ctx.storage.get(_sender_key(sender))
     st = _load(ctx, current) if current else None
-    if st is None:
-        await ctx.send(sender, _chat_message([StartSessionContent(type="start-session")]))
+    word = text.lower().strip(" !.?")
 
-    # A pending ask consumes APPROVE/SKIP before any new brief.
-    word = text.lower().strip(" !.")
-    if st and st.pending_ask and word in ("approve", "skip"):
-        item_id = st.pending_ask
-        st.pending_ask = None                 # consumed once — no replay
-        _save(ctx, st)
-        await ctx.send(peer("gatekeeper"), ApprovalResponse(
-            mission_id=st.mission_id, item_id=item_id, approved=(word == "approve")))
+    # Send the text first so the active request can receive it as its primary reply.
+    if (word.startswith("status ") or word.startswith("check lastcall status")
+            or word.startswith("show lastcall status")):
+        word = "status"
+    if word in ("status", "lastcall status", "approve", "skip"):
+        ctx.logger.info(f"LastCall command: {word}")
+        if not st:
+            answer = "No mission in this chat. Type START LASTCALL to run the five-gift demo."
+        elif word in ("status", "lastcall status"):
+            if st.approval and not st.submitted_item:
+                ctx.storage.set(_session_key(st.mission_id) + ":shown", st.approval.item_id)
+            answer = _status(st)
+        elif st.approval and not st.submitted_item and ctx.storage.get(_session_key(st.mission_id) + ":shown") == st.approval.item_id:
+            item_id = st.approval.item_id
+            item = next(i for i in st.items if i.id == item_id)
+            ctx.storage.set(_session_key(st.mission_id) + ":shown", "")
+            st.shown_ask = None
+            st.submitted_item = item_id
+            st.submitted_action = word.upper()
+            _save(ctx, st)
+            try:
+                await ctx.send(peer("gatekeeper"), ApprovalResponse(
+                    mission_id=st.mission_id, item_id=item_id, approved=(word == "approve")))
+            except Exception:
+                latest = _load(ctx, st.mission_id)
+                if latest and latest.submitted_item == item_id:
+                    latest.submitted_item = latest.submitted_action = None
+                    _save(ctx, latest)
+                answer = "Couldn't confirm delivery to Gatekeeper. Type STATUS before trying another decision."
+            else:
+                # Hosted dispatch is asynchronous. Never claim a purchase until its report is persisted.
+                latest = _load(ctx, st.mission_id)
+                for _ in range(2):
+                    if latest and not latest.submitted_item:
+                        break
+                    await sleep(0.25)
+                    latest = _load(ctx, st.mission_id)
+                if latest and not latest.submitted_item and latest.result:
+                    if latest.approval:
+                        latest.shown_ask = latest.approval.item_id
+                        _save(ctx, latest)
+                    answer = _status(latest, trace=False)
+                else:
+                    answer = (f"Submitted {word.upper()} for {item.recipient}. "
+                              "Type STATUS for Gatekeeper's confirmed decision. No real money is spent.")
+        else:
+            answer = "No displayed approval to act on. Type STATUS first."
+        await ctx.send(sender, _reply(answer))
+        await ctx.send(sender, ack)
         return
 
-    # ── new mission ──
-    brief = llm.parse_brief(text)     # None → deterministic fallback below
+    # ASI:One may send extra conversational turns. Only the explicit start command
+    # can replace the active mission; do not turn those extra turns into shopping briefs.
+    start = "start lastcall"
+    lowered = text.lower()
+    natural = not current and len(text.split()) >= 8 and any(k in lowered for k in ("gift", "shopping"))
+    if not natural and lowered != start and not lowered.startswith(start + ":"):
+        await ctx.send(sender, ack)
+        return
+    if lowered == start or lowered.startswith(start + ":"):
+        text = text[len(start):].lstrip(": ")
+    brief = llm.parse_brief(text) if text else None
     if brief:
         items = [ListItem(**i) for i in brief["items"]]
         policy = Policy(budget_cap=brief["budget_cap"], deadline=date.fromisoformat(brief["deadline"]))
@@ -156,7 +290,8 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     await ctx.send(sender, _reply(
         f"🎯 Mission accepted: {len(items)} gifts, ${policy.budget_cap:.0f} cap, "
         f"everything in hand by {policy.deadline.isoformat()}. Hunting now — "
-        f"big box, online, and the off-price rack."))
+        f"big box, online, and the off-price rack. Type STATUS in about 30 seconds."))
+    await ctx.send(sender, ack)
 
     for it in items:
         for scout in ("price_scout", "local_scout"):
@@ -171,6 +306,10 @@ async def on_quotes(ctx: Context, sender: str, msg: QuoteBatch):
     if not st:
         return
     st.quotes.setdefault(msg.item_id, []).extend(msg.quotes)
+    scout = next((r for r in ("price_scout", "local_scout") if sender == peer(r)), None)
+    if scout:
+        counts = st.scout_quotes.setdefault(scout, {})
+        counts[msg.item_id] = counts.get(msg.item_id, 0) + len(msg.quotes)
 
     if msg.item_id in st.rescues:             # substitute quotes → re-stack one item
         subs = [q for q in st.quotes[msg.item_id] if q.is_substitute]
@@ -181,9 +320,7 @@ async def on_quotes(ctx: Context, sender: str, msg: QuoteBatch):
             st.declined.add(msg.item_id)
             _save(ctx, st)
             item = next(i for i in st.items if i.id == msg.item_id)
-            await ctx.send(st.sender, _reply(
-                f"🪨 {item.recipient}: could not verify before "
-                f"{st.policy.deadline.isoformat()} — reported, not claimed."))
+
         return
 
     st.batches[msg.item_id] = st.batches.get(msg.item_id, 0) + 1
@@ -202,7 +339,6 @@ async def on_decisions(ctx: Context, sender: str, msg: DecisionBatch):
     st = _load(ctx, msg.mission_id)
     if not st:
         return
-    user = st.sender
     by_item: dict[str, list] = {}
     for d in msg.decisions:
         st.decisions.setdefault(d.quote.item_id, []).append(d)
@@ -218,30 +354,22 @@ async def on_decisions(ctx: Context, sender: str, msg: DecisionBatch):
                 if item_id not in st.declined:     # honest decline — once, no loop
                     st.declined.add(item_id)
                     _save(ctx, st)
-                    await ctx.send(user, _reply(
-                        f"🪨 {item.recipient}: could not verify before "
-                        f"{st.policy.deadline.isoformat()} — reported, not claimed."))
+
                 continue
             st.rescues.add(item_id)                # everything vetoed → RESCUE
             st.phase += 1
             _save(ctx, st)
             spec = llm.rescue_spec(item.query, item.allocation) or engines.rescue_spec(item)
-            await ctx.send(user, _reply(
-                f"🔄 {item.recipient}'s pick can't make it — finding a stand-in "
-                f"that's in budget and lands by {st.policy.deadline.isoformat()}…"))
+
             await ctx.send(peer("price_scout"), HuntRequest(
                 mission_id=msg.mission_id, item=item,
                 zip_code="94103", rescue_spec=spec))
             continue
-        if best.quote.is_substitute:                  # the evidence, on the record
-            q = best.quote
-            await ctx.send(user, _reply(
-                f"🔄 Stand-in verified: {q.retailer} · ${best.true_price:.2f} landed · "
-                f"{'pickup today' if q.pickup_today else f'eta {q.eta_days}d'} · "
-                f"passes every gate — approve to buy."))
+        st.ranked[item_id] = best
         picks.append(best)
 
     if picks:
+        _save(ctx, st)
         # one source of truth for SAVED — the same number the board and pitch quote
         savings = engines.savings_vs_field(
             [d for ds in st.decisions.values() for d in ds], st.policy)
@@ -256,15 +384,31 @@ async def on_report(ctx: Context, sender: str, msg: ExecutionReport):
     st = _load(ctx, msg.mission_id)
     if not st:
         return
-    user = st.sender
-    st.pending_ask = msg.asks[0].item_id if msg.asks else None
-    _save(ctx, st)
-    for a in msg.asks:
-        await ctx.send(user, _reply(f"⏸ {a.text}  — reply APPROVE or SKIP"))
+    st.execution = msg
+    st.approval = msg.asks[0] if msg.asks else None
+    st.pending_ask = st.approval.item_id if st.approval else None
+    if st.shown_ask != st.pending_ask:
+        st.shown_ask = None
+    if st.submitted_item and all(a.item_id != st.submitted_item for a in msg.asks):
+        key = st.submitted_item
+        item = next(i for i in st.items if i.id == key)
+        receipt = next((p for p in msg.purchases if p.item_id == key), None)
+        blocked = next((d for d in msg.blocked if d.quote.item_id == key), None)
+        if receipt:
+            ref = f"{st.mission_id}-{key}"
+            st.result = (f"Gatekeeper approved {item.recipient}. Simulated order completed at {receipt.retailer}. "
+                         f"Receipt reference {ref}, ${receipt.true_price:.2f}.")
+        elif blocked and st.submitted_action == "SKIP":
+            st.result = f"Gatekeeper skipped {item.recipient}. No order placed for this item."
+        elif blocked:
+            st.result = f"Gatekeeper blocked {item.recipient}: {blocked.reasons[-1] if blocked.reasons else 'did not pass recheck'}."
+        if receipt or blocked:
+            st.submitted_item = st.submitted_action = None
     if msg.complete:
-        await ctx.send(user, _reply(engines.format_report(
-            msg.purchases, msg.asks, msg.blocked, msg.spent, msg.saved,
-            st.policy.budget_cap)))
-        await ctx.send(user, _chat_message([EndSessionContent(type="end-session")]))
+        st.receipt_summary = (f"{len(msg.purchases)} simulated receipts, ${msg.spent:.2f} simulated total. "
+                              "No real purchases or charges.")
+    else:
+        st.receipt_summary = None
+    _save(ctx, st)
 
 agent.include(chat, publish_manifest=True)
