@@ -2,6 +2,20 @@
 
 The actual build. Five agents, shared engines, demo fixtures, and a rehearsal harness that runs the 60-second mission loop in-process. Runs with **zero API keys** (fixture mode) and goes **live** as you add keys.
 
+## Live Agentverse roster
+
+The hosted source is in [`hosted/`](hosted/), with an [upload and wiring checklist](hosted/README.md). Start with Mission Control in ASI:One. PRICE-SCOUT and Local Scout have separate chat entry points for labeled fixture quotes. The local rehearsal is a separate path. No agent places a real order or charges a card.
+
+| Agent | Agentverse address | Role |
+| --- | --- | --- |
+| Mission Control | `agent1qd0mng50vrgd8rmjrw65lf3nsxrmf83u7p9fkmtn92yulmfhuazfqsh7t5c` | Agent Chat Protocol entry point, mission routing, and approvals |
+| PRICE-SCOUT | `agent1qfymj7gh7l2yv7mq9mu6y5stuq27xj7g5qw0zg9wd0qw9a6dr9jkqa5m4nh` | Online fixture quotes in chat and price quotes for the mission |
+| Local Scout | `agent1qtv47sle63chukxndq3n9hy6qcs9mxvjw4tj6hh7m6av5ys48qpdvxmgw4n` | Local pickup fixture quotes in chat and in-store quote routing |
+| Stacker | `agent1q0tqrevpwuate34ly3sdva8dvmdzcpxg60c82g93wfexn06kdchuguh7pgx` | Ranks offers against the mission budget and delivery deadline |
+| Gatekeeper | `agent1qwpjkddqkf03l2pveppttlv3yv89tpx24g5lpr9cgsxwtszurhfxwpq4v7m` | Holds risky picks for human approval and records simulated receipts |
+
+Resources: [Agentverse Hosted Code Editor](https://docs.agentverse.ai/documentation/create-agents/hosted-code-editor), [Agent Chat Protocol setup](https://docs.agentverse.ai/documentation/getting-started/enable-chat-protocol), and the [Winterhack marketplace](https://hackathons.crewbasecollective.com/marketplace) (search `LASTCALL`).
+
 ```
 lastcall/
 ├── README.md              ← you are here
