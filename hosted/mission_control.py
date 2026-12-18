@@ -313,6 +313,16 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
         has_status = "status" in lowered
         has_at = "@" in raw
         ctx.logger.info(f"LastCall unmatched text: contains_status={has_status}; contains_mention={has_at}; own_tag_removed={raw != text}")
+        # Answer a normal first ask with useful directions, without launching a
+        # mission for unrelated text or feeding an agent-to-agent reply loop.
+        key = "lastcall:help-cooldown:v1:" + sender
+        now = time()
+        if now - (ctx.storage.get(key) or 0) >= 30:
+            ctx.storage.set(key, now)
+            prefix = "I didn't recognize that as a LastCall command. "
+            if st:
+                prefix += "Your current mission is unchanged. "
+            await ctx.send(sender, _reply(prefix + _WELCOME))
         await ctx.send(sender, ack)
         return
     if lowered == start or lowered.startswith(start + ":"):
