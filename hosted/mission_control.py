@@ -7,7 +7,7 @@ from uuid import uuid4
 from pydantic.v1 import Field
 from uagents import Context, Model, Protocol
 from uagents_core.contrib.protocols.chat import (
-    chat_protocol_spec, ChatAcknowledgement, ChatMessage, TextContent,
+    chat_protocol_spec, ChatAcknowledgement, ChatMessage, TextContent, StartSessionContent,
 )
 from models import (HuntRequest, QuoteBatch, StackRequest, DecisionBatch,
                     ExecuteRequest, ExecutionReport, ApprovalRequest, ApprovalResponse, ListItem, Policy, Quote, Decision)
@@ -202,6 +202,19 @@ def _status(st: Session, trace=True) -> str:
     return "\n".join(lines)
 
 
+_WELCOME = (
+    "I'm LastCall. I send two scouts to find gifts, compare prices and deadlines, and ask before a risky pickup or a swap.\n\n"
+    "START LASTCALL: run the five-gift demo with a $300 budget.\n"
+    "LASTCALL STATUS: see scout finds, ranked picks, budget and any hold.\n"
+    "APPROVE or SKIP: choose only after a hold is shown.\n\n"
+    "Demo offers and purchases are simulated. No real orders or charges."
+)
+_DEMO_STARTERS = (
+    "show me what you can do", "tell me what you were created to do",
+    "show me the lastcall demo", "run the lastcall demo",
+)
+
+
 def _normalize_chat_text(text: str) -> str:
     # The ASI:One composer auto-prefixes messages to an agent with its own mention.
     # Strip only this agent's exact address, never a different recipient's mention.
@@ -216,12 +229,29 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     raw = " ".join(part.text for part in msg.content if isinstance(part, TextContent)).strip()
     text = _normalize_chat_text(raw)
     if not text:
-        ctx.logger.info("LastCall chat envelope: no text content")
+        if any(isinstance(part, StartSessionContent) for part in msg.content):
+            key = "lastcall:welcome:v1:" + str(getattr(ctx, "session", sender))
+            if ctx.storage.get(key) is None:
+                ctx.storage.set(key, True)
+                await ctx.send(sender, _reply(_WELCOME))
         await ctx.send(sender, ack)
         return
     current = ctx.storage.get(_sender_key(sender))
     st = _load(ctx, current) if current else None
     word = text.lower().strip(" !.?")
+    if word in ("hello", "hi", "hey", "help", "menu", "lastcall help", "what can you do", "help me get started"):
+        await ctx.send(sender, _reply(_WELCOME))
+        await ctx.send(sender, ack)
+        return
+    if word in _DEMO_STARTERS:
+        if st and not st.receipt_summary:
+            if st.approval and not st.submitted_item:
+                ctx.storage.set(_session_key(st.mission_id) + ":shown", st.approval.item_id)
+            await ctx.send(sender, _reply(_status(st)))
+            await ctx.send(sender, ack)
+            return
+        text = "START LASTCALL"
+
 
     # Send the text first so the active request can receive it as its primary reply.
     if (word.startswith("status ") or word.startswith("check lastcall status")
