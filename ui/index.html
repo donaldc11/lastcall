@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LastCall — Mission Board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,650;1,9..144,600&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap">
+<style>
+  :root{
+    --bg:#0C1F18;          /* Midnight Spruce */
+    --panel:#132A20;
+    --panel2:#0F241B;
+    --line:#1F3D31;
+    --ink:#F5F1E6;         /* Snow */
+    --body:#B8C9BE;
+    --dim:#7E948A;
+    --gold:#FFB454;        /* Gold Ribbon */
+    --ever:#2E7D5B;        /* Evergreen fill */
+    --ever-t:#4CC98F;      /* Evergreen text on dark */
+    --cran:#E4574C;        /* Cranberry */
+    --frost:#9BD4E4;       /* Frost */
+    --snow-ink:#14261D;    /* ink on Snow cards */
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  body{
+    background:var(--bg);
+    color:var(--body);
+    font-family:'Inter',sans-serif;
+    font-size:15px;line-height:1.55;
+    -webkit-font-smoothing:antialiased;
+    min-height:100vh;
+  }
+  .wrap{max-width:880px;margin:0 auto;padding:34px 18px 90px;position:relative;z-index:1;}
+
+  /* ---------- snow (one quiet layer) ---------- */
+  #snow{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden;}
+  .flake{position:absolute;top:-12px;border-radius:50%;background:#F5F1E6;animation:fall linear infinite;}
+  @keyframes fall{to{transform:translateY(110vh);}}
+
+  /* ---------- header ---------- */
+  .eyebrow{
+    font-family:'IBM Plex Mono',monospace;
+    font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--gold);
+  }
+  header{margin-bottom:22px;}
+  .brandrow{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;}
+  h1{
+    font-family:'Fraunces',serif;font-style:italic;font-weight:600;
+    font-size:clamp(2rem,7vw,2.9rem);color:var(--ink);letter-spacing:.01em;line-height:1;
+  }
+  h1 .star{color:var(--gold);font-style:normal;}
+  .thesis{font-size:15px;color:var(--body);margin-top:8px;max-width:36em;}
+  .thesis b{color:var(--ink);font-weight:600;}
+  .briefline{
+    font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--dim);
+    margin-top:10px;letter-spacing:.04em;
+  }
+
+  /* ---------- controls ---------- */
+  .controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:18px 0 20px;}
+  button{font-family:'Inter',sans-serif;cursor:pointer;border-radius:10px;}
+  .btn-run{
+    background:var(--gold);color:#14261D;border:none;
+    font-weight:600;font-size:15px;padding:13px 26px;min-height:48px;
+  }
+  .btn-run:hover{filter:brightness(1.06);}
+  .btn-ghost{
+    background:transparent;color:var(--body);border:1px solid var(--line);
+    font-weight:500;font-size:14px;padding:12px 18px;min-height:48px;
+  }
+  .btn-ghost:hover{border-color:var(--dim);color:var(--ink);}
+  .autopilot{
+    display:flex;align-items:center;gap:8px;margin-left:auto;
+    font-family:'IBM Plex Mono',monospace;font-size:11.5px;color:var(--dim);
+    cursor:pointer;user-select:none;min-height:44px;
+  }
+  .autopilot input{accent-color:var(--gold);width:16px;height:16px;cursor:pointer;}
+  :focus-visible{outline:2px solid var(--gold);outline-offset:2px;}
+
+  /* ---------- ribbon meter (the signature) ---------- */
+  .meterbox{margin-bottom:8px;}
+  .ribbon{
+    position:relative;height:18px;border-radius:9px;
+    background:var(--panel2);border:1px solid var(--line);
+  }
+  .ribbon-fill{
+    position:absolute;inset:1px auto 1px 1px;width:calc(100% - 2px);
+    border-radius:8px;
+    background:linear-gradient(90deg,var(--ever) 0%,var(--gold) 100%);
+    transition:width .8s cubic-bezier(.22,1,.36,1);
+  }
+  .bow{
+    position:absolute;right:-7px;top:50%;transform:translateY(-50%);
+    width:16px;height:16px;z-index:2;
+  }
+  .bow::before,.bow::after{
+    content:'';position:absolute;width:11px;height:11px;background:var(--gold);
+    border-radius:2px;top:2.5px;
+  }
+  .bow::before{left:0;transform:rotate(45deg);border-radius:8px 2px 8px 2px;}
+  .bow::after{right:0;transform:rotate(-45deg);border-radius:2px 8px 2px 8px;}
+  .bow i{
+    position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    width:6px;height:6px;background:#14261D;border-radius:50%;z-index:2;
+  }
+  .stats{
+    display:flex;gap:8px 26px;flex-wrap:wrap;
+    font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--dim);
+    margin-top:10px;letter-spacing:.06em;
+  }
+  .stats b{color:var(--ink);font-weight:600;font-size:14px;}
+  .stats .sv b{color:var(--ever-t);}
+
+  /* ---------- beat timeline ---------- */
+  .beats{
+    display:flex;gap:4px;flex-wrap:wrap;margin:16px 0 26px;
+    font-family:'IBM Plex Mono',monospace;font-size:10px;letter-spacing:.12em;
+  }
+  .beat{
+    display:flex;align-items:center;gap:6px;color:var(--dim);
+    padding:5px 9px;border:1px solid transparent;border-radius:999px;
+    text-transform:uppercase;
+  }
+  .beat i{width:7px;height:7px;border-radius:50%;background:var(--line);}
+  .beat.active{color:var(--gold);border-color:var(--line);background:var(--panel);}
+  .beat.active i{background:var(--gold);}
+  .beat.done{color:var(--ever-t);}
+  .beat.done i{background:var(--ever);}
+
+  /* ---------- gift tags ---------- */
+  .stack{display:flex;flex-direction:column;gap:10px;}
+  .tag{
+    display:grid;grid-template-columns:5px 1fr auto;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    overflow:hidden;position:relative;
+  }
+  .stripe{background:var(--line);}
+  .tag.hunting .stripe{background:var(--frost);}
+  .tag.picked .stripe{background:var(--gold);}
+  .tag.secured .stripe{background:var(--ever);}
+  .tag.asking .stripe{background:var(--gold);}
+  .tag.rescue .stripe{background:var(--frost);}
+  .tag.blocked .stripe,.tag.skipped .stripe{background:var(--cran);}
+  .tag-main{padding:13px 14px 13px 34px;position:relative;min-width:0;}
+  .hole{
+    position:absolute;left:13px;top:15px;width:11px;height:11px;border-radius:50%;
+    background:var(--bg);border:2px solid var(--dim);
+  }
+  .tag-top{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;}
+  .who{font-family:'Fraunces',serif;font-weight:650;font-size:18px;color:var(--ink);}
+  .what{font-size:13.5px;color:var(--body);}
+  .alloc{font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:var(--dim);margin-left:auto;letter-spacing:.06em;}
+  .math{
+    display:none;font-family:'IBM Plex Mono',monospace;font-size:11.5px;color:var(--frost);
+    margin-top:7px;letter-spacing:.02em;
+  }
+  .tag.stacked .math{display:block;}
+  .why{font-size:12.5px;color:var(--dim);margin-top:5px;}
+  .tag.secured .why{color:var(--body);}
+  .tag-side{
+    padding:13px 14px;text-align:right;min-width:118px;
+    display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:6px;
+  }
+  .ribbon-status{
+    font-family:'IBM Plex Mono',monospace;font-size:9.5px;letter-spacing:.14em;
+    border:1px solid currentColor;border-radius:999px;padding:3px 9px;
+    color:var(--dim);text-transform:uppercase;white-space:nowrap;
+  }
+  .tag.hunting .ribbon-status,.tag.rescue .ribbon-status{color:var(--frost);}
+  .tag.picked .ribbon-status{color:var(--gold);}
+  .tag.secured .ribbon-status{color:var(--ever-t);}
+  .tag.asking .ribbon-status{color:var(--gold);}
+  .tag.blocked .ribbon-status,.tag.skipped .ribbon-status{color:var(--cran);}
+  .price{
+    display:none;font-family:'Fraunces',serif;font-weight:650;font-size:24px;color:var(--ink);
+    line-height:1;
+  }
+  .tag.secured .price{display:block;}
+  .savedline{display:none;font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:var(--ever-t);}
+  .tag.secured .savedline{display:block;}
+  .stamp{
+    position:absolute;right:118px;top:50%;
+    transform:translateY(-50%) rotate(-8deg) scale(1.6);opacity:0;
+    font-family:'IBM Plex Mono',monospace;font-size:10.5px;font-weight:600;letter-spacing:.14em;
+    color:var(--ever-t);border:2px solid var(--ever-t);border-radius:6px;padding:3px 9px;
+    transition:transform .35s cubic-bezier(.34,1.56,.64,1),opacity .3s;pointer-events:none;
+    text-transform:uppercase;background:rgba(12,31,24,.82);
+  }
+  .tag.secured .stamp{opacity:1;transform:translateY(-50%) rotate(-8deg) scale(1);}
+  .swapbadge{
+    display:none;font-family:'IBM Plex Mono',monospace;font-size:9.5px;letter-spacing:.12em;
+    color:var(--gold);border:1px dashed var(--gold);border-radius:6px;padding:2px 7px;
+    text-transform:uppercase;
+  }
+  .tag.swapped .swapbadge{display:inline-block;}
+
+  /* ---------- approval sheets ---------- */
+  .veil{
+    position:fixed;inset:0;background:rgba(4,10,8,.6);z-index:40;
+    opacity:0;pointer-events:none;transition:opacity .3s;
+  }
+  .veil.on{opacity:1;pointer-events:auto;}
+  .sheet{
+    position:fixed;left:50%;bottom:0;transform:translate(-50%,110%);z-index:50;
+    width:min(460px,calc(100vw - 24px));
+    background:var(--ink);color:var(--snow-ink);border-radius:16px 16px 0 0;
+    padding:22px 22px 24px;transition:transform .45s cubic-bezier(.22,1,.36,1);
+    box-shadow:0 -12px 40px rgba(0,0,0,.45);
+  }
+  .sheet.on{transform:translate(-50%,0);}
+  .sheet .eyebrow{color:#A3541B;}
+  .sheet h3{font-family:'Fraunces',serif;font-weight:650;font-size:22px;color:var(--snow-ink);margin:6px 0 2px;}
+  .sheet .bigprice{font-family:'IBM Plex Mono',monospace;font-weight:600;font-size:30px;color:var(--snow-ink);}
+  .facts{list-style:none;margin:12px 0 16px;font-family:'IBM Plex Mono',monospace;font-size:12px;line-height:1.9;color:#41564B;}
+  .facts li{border-top:1px dashed #D8D2C2;padding:3px 0;}
+  .facts li:first-child{border-top:none;}
+  .facts .ok{color:#1F7A4D;font-weight:600;}
+  .facts .no{color:#B23A31;font-weight:600;}
+  .sheetbtns{display:flex;gap:10px;}
+  .btn-approve{
+    flex:1;background:var(--ever);color:#F5F1E6;border:none;
+    font-weight:600;font-size:15px;min-height:50px;
+  }
+  .btn-approve:hover{filter:brightness(1.08);}
+  .btn-gold{
+    flex:1;background:var(--gold);color:#14261D;border:none;
+    font-weight:600;font-size:15px;min-height:50px;
+  }
+  .btn-gold:hover{filter:brightness(1.06);}
+  .btn-skipdark{
+    background:transparent;color:#41564B;border:1.5px solid #C9C2B0;
+    font-weight:500;font-size:14px;padding:12px 20px;min-height:50px;
+  }
+  .vs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 16px;}
+  .vs .col{border:1px solid #D8D2C2;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.6;}
+  .vs .col h4{font-family:'IBM Plex Mono',monospace;font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin-bottom:4px;color:#41564B;}
+  .vs .orig h4{color:#B23A31;}
+  .vs .stand h4{color:#1F7A4D;}
+  .vs .strike{text-decoration:line-through;color:#77806F;}
+  .vs .mono{font-family:'IBM Plex Mono',monospace;font-size:11.5px;}
+
+  /* ---------- report ---------- */
+  .report{
+    display:none;margin-top:30px;background:var(--ink);color:var(--snow-ink);
+    border-radius:14px;padding:20px 20px 16px;
+  }
+  .report.on{display:block;}
+  .report-head{
+    display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;
+    border-bottom:2px solid var(--snow-ink);padding-bottom:10px;margin-bottom:6px;
+  }
+  .report-head b{font-family:'Fraunces',serif;font-weight:650;font-size:18px;letter-spacing:.02em;}
+  .report-head span{font-family:'IBM Plex Mono',monospace;font-size:10.5px;letter-spacing:.12em;color:#41564B;}
+  .rrow{
+    display:grid;grid-template-columns:22px 1fr auto;gap:10px;align-items:baseline;
+    padding:9px 0;border-bottom:1px dashed #D8D2C2;
+    opacity:0;transform:translateY(6px);transition:opacity .4s,transform .4s;
+    font-size:13px;
+  }
+  .rrow.in{opacity:1;transform:none;}
+  .rrow .ic{font-size:14px;}
+  .rrow .rw{font-weight:600;color:var(--snow-ink);}
+  .rrow .rd{display:block;font-size:11.5px;color:#5C6B5E;font-family:'IBM Plex Mono',monospace;}
+  .rrow .rn{font-family:'IBM Plex Mono',monospace;font-size:12.5px;text-align:right;color:var(--snow-ink);white-space:nowrap;}
+  .rrow .rn .sv{color:#1F7A4D;font-size:11px;display:block;}
+  .rtotal{
+    display:flex;justify-content:space-between;gap:6px 18px;flex-wrap:wrap;
+    font-family:'IBM Plex Mono',monospace;font-size:12px;color:#41564B;
+    padding:12px 0 4px;
+  }
+  .rtotal b{color:var(--snow-ink);}
+  .rtotal .sv{color:#1F7A4D;font-weight:600;}
+  .rstamp{
+    margin:10px auto 2px;width:max-content;max-width:100%;
+    font-family:'IBM Plex Mono',monospace;font-weight:600;font-size:12px;letter-spacing:.16em;
+    color:#1F7A4D;border:2.5px solid #1F7A4D;border-radius:8px;padding:6px 14px;
+    transform:rotate(-3deg);text-transform:uppercase;
+  }
+  .footnote{
+    margin-top:26px;font-family:'IBM Plex Mono',monospace;font-size:10.5px;
+    color:var(--dim);letter-spacing:.06em;line-height:1.9;
+  }
+
+  @media (max-width:560px){
+    .tag{grid-template-columns:4px 1fr;}
+    .tag-side{
+      grid-column:2;flex-direction:row;align-items:center;justify-content:space-between;
+      padding:0 14px 12px 34px;min-width:0;
+    }
+    .stamp{right:14px;top:38%;}
+    .autopilot{margin-left:0;}
+    .vs{grid-template-columns:1fr;}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{transition:none!important;animation:none!important;}
+    .rrow{opacity:1;transform:none;}
+  }
+</style>
+</head>
+<body>
+<div id="snow" aria-hidden="true"></div>
+
+<div class="wrap">
+
+  <header>
+    <div class="brandrow">
+      <h1>LastCall<span class="star"> ✶</span></h1>
+      <span class="eyebrow">Mission board · Dec 18 · Team Frostbyte</span>
+    </div>
+    <p class="thesis"><b>Five gifts. One envelope. It buys — you tap.</b> Press run and watch the mission execute: hunts fire, discounts stack, the budget drains, and the two human moments wait for a judge's thumb.</p>
+    <p class="briefline">BRIEF · 5 gifts · $300 cap · auto-buy within allocation · everything in hand by Dec 24</p>
+  </header>
+
+  <div class="controls">
+    <button class="btn-run" id="runBtn" onclick="run()">Run the mission ▸</button>
+    <button class="btn-ghost" onclick="reset()">Reset</button>
+    <label class="autopilot"><input type="checkbox" id="auto"> auto-pilot (records both taps)</label>
+  </div>
+
+  <div class="meterbox">
+    <div class="ribbon" role="img" aria-label="Budget ribbon: remaining budget shrinks as the mission spends">
+      <div class="ribbon-fill" id="fill"></div>
+      <div class="bow" aria-hidden="true"><i></i></div>
+    </div>
+    <div class="stats">
+      <span>SPENT <b id="spentV">$0.00</b></span>
+      <span class="sv">SAVED <b id="savedV">$0.00</b></span>
+      <span>LEFT <b id="leftV">$300.00</b></span>
+      <span>SECURED <b id="secV">0/5</b></span>
+    </div>
+  </div>
+
+  <div class="beats" id="beats">
+    <span class="beat" data-b="0"><i></i>Brief</span>
+    <span class="beat" data-b="1"><i></i>Hunt</span>
+    <span class="beat" data-b="2"><i></i>Stack</span>
+    <span class="beat" data-b="3"><i></i>Decide</span>
+    <span class="beat" data-b="4"><i></i>Execute</span>
+    <span class="beat" data-b="5"><i></i>Prove</span>
+  </div>
+
+  <div class="stack" id="stack"></div>
+
+  <section class="report" id="report" aria-live="polite">
+    <div class="report-head"><b>Mission report · Dec 18</b><span id="rhead">RUNNING…</span></div>
+    <div id="rrows"></div>
+    <div class="rtotal" id="rtotal"></div>
+    <div class="rstamp" id="rstamp"></div>
+  </section>
+
+  <p class="footnote">Fixture data from the LastCall build kit · tax 8.75% · delivery gate: in hand by Dec 24 · payment simulated, state machine real.</p>
+</div>
+
+<!-- approval sheet: the ask -->
+<div class="veil" id="veil"></div>
+<div class="sheet" id="sheetAsk" role="dialog" aria-label="Approval needed: Mom's scarf" aria-live="polite">
+  <span class="eyebrow">Policy says ask — not guess</span>
+  <h3>Mom's cashmere scarf</h3>
+  <span class="bigprice">$43.47</span>
+  <ul class="facts">
+    <li>Nordstrom Rack · in-store only · pickup today</li>
+    <li>Store closes 20:00 — <span class="no">5.9h window</span></li>
+    <li>Beats Macy's ($74.55 w/ probable coupon) by <span class="ok">$31.08</span></li>
+  </ul>
+  <div class="sheetbtns">
+    <button class="btn-approve" onclick="answer('approve')">Approve $43.47</button>
+    <button class="btn-skipdark" onclick="answer('skip')">Skip</button>
+  </div>
+</div>
+
+<!-- approval sheet: the rescue swap -->
+<div class="sheet" id="sheetSwap" role="dialog" aria-label="Rescue: buy the stand-in?" aria-live="polite">
+  <span class="eyebrow">Rescue — original vetoed by the delivery gate</span>
+  <h3>Office white elephant</h3>
+  <div class="vs">
+    <div class="col orig">
+      <h4>Original</h4>
+      <span class="mono strike">12-in-1 gadget set · $19.58</span><br>
+      <span class="mono no">arrives Dec 26 ✕ after Christmas</span>
+    </div>
+    <div class="col stand">
+      <h4>Stand-in</h4>
+      <span class="mono">Mini desk arcade · $9.78</span><br>
+      <span class="mono ok">pickup today ✓ · 4.6★</span>
+    </div>
+  </div>
+  <div class="sheetbtns">
+    <button class="btn-gold" onclick="answer('approve')">Buy this instead — $9.78</button>
+    <button class="btn-skipdark" onclick="answer('skip')">Skip</button>
+  </div>
+</div>
+
+<script>
+(function(){
+  'use strict';
+
+  /* ---------- snow, quietly ---------- */
+  var RM = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(!RM){
+    var snow = document.getElementById('snow');
+    for(var i=0;i<22;i++){
+      var f = document.createElement('span');
+      f.className = 'flake';
+      var s = 2 + Math.random()*3;
+      f.style.width = s+'px'; f.style.height = s+'px';
+      f.style.left = (Math.random()*100)+'%';
+      f.style.opacity = (0.05 + Math.random()*0.08).toFixed(2);
+      f.style.animationDuration = (26 + Math.random()*14)+'s';
+      f.style.animationDelay = (-Math.random()*30)+'s';
+      snow.appendChild(f);
+    }
+  }
+
+  /* ---------- data (build-kit fixtures, tax 8.75%) ---------- */
+  var CAP = 300, TAGS = {
+    dad:   {who:'Dad', item:'espresso machine', alloc:120, price:109.49, saved:30.80, n:3,
+            why:'Target pickup · RedCard + Slickdeals stacked · beats Amazon by $30.80',
+            math:'$119.99 + $10.50 tax − $21.00 discounts = $109.49', eta:'in hand today · pickup', src:'Target'},
+    mom:   {who:'Mom', item:'cashmere scarf', alloc:90, price:43.47, saved:31.08, n:2,
+            why:'Nordstrom Rack · in-store only, closes 20:00 · beats Macy\u2019s by $31.08',
+            math:'$39.97 + $3.50 tax = $43.47 · the rack sticker IS the discount', eta:'in hand today · pickup', src:'Nordstrom Rack'},
+    sam:   {who:'Sam', item:'mechanical keyboard', alloc:100, price:86.99, saved:16.31, n:2,
+            why:'eBay · arrives Dec 21 · beats Best Buy by $16.31',
+            math:'$79.99 + $7.00 tax = $86.99', eta:'arrives Dec 21', src:'eBay'},
+    ava:   {who:'Ava', item:'kids art set', alloc:30, price:24.46, saved:0, n:1,
+            why:'Amazon · arrives Dec 23 · under allocation',
+            math:'$22.49 + $1.97 tax = $24.46', eta:'arrives Dec 23', src:'Amazon'},
+    office:{who:'Office', item:'white elephant gadget', alloc:20, price:9.78, saved:9.80, n:1,
+            why:'Original vetoed: arrives Dec 26 · stand-in: mini desk arcade, pickup today',
+            math:'$8.99 + $0.79 tax = $9.78 · swap approved', eta:'in hand today · pickup', src:'Target'}
+  };
+  var TICKERS = {
+    dad:'SerpAPI ✓ · eBay ✓ · Best Buy ✓ · rack ✓ — 3 quotes',
+    mom:'Rack ✓ in-store · Macy\u2019s ✓ — 2 quotes',
+    sam:'eBay ✓ · Best Buy ✓ — 2 quotes',
+    ava:'Amazon ✓ — 1 quote',
+    office:'Amazon ✓ — 1 quote'
+  };
+  var ORDER = ['dad','mom','sam','ava','office'];
+
+  /* ---------- state ---------- */
+  var spent=0, savedTotal=0, secured=0, token=0, timers=[], tapRes=null, results={};
+  function sleep(ms){ return new Promise(function(r){ timers.push(setTimeout(r,ms)); }); }
+  function alive(t){ return t===token; }
+  var $ = function(s){ return document.querySelector(s); };
+
+  /* ---------- render ---------- */
+  function renderTags(){
+    var html='';
+    ORDER.forEach(function(id){
+      var t=TAGS[id];
+      html += '<article class="tag" id="tag-'+id+'">'
+        + '<div class="stripe" aria-hidden="true"></div>'
+        + '<div class="tag-main"><span class="hole" aria-hidden="true"></span>'
+        + '<div class="tag-top"><span class="who">'+t.who+'</span>'
+        + '<span class="what">'+t.item+'</span>'
+        + '<span class="alloc">alloc $'+t.alloc.toFixed(0)+'</span></div>'
+        + '<div class="math">'+t.math+'</div>'
+        + '<div class="why" id="why-'+id+'">On the list — waiting for the brief.</div>'
+        + '</div>'
+        + '<div class="tag-side"><span class="swapbadge">swap</span>'
+        + '<span class="ribbon-status" id="st-'+id+'">On list</span>'
+        + '<span class="price" id="pr-'+id+'">$'+t.price.toFixed(2)+'</span>'
+        + '<span class="savedline" id="sv-'+id+'">'+(t.saved>0 ? 'saved $'+t.saved.toFixed(2) : 'best of '+t.n)+'</span>'
+        + '</div>'
+        + '<span class="stamp" aria-hidden="true">paid · '+t.src+'</span>'
+        + '</article>';
+    });
+    $('#stack').innerHTML = html;
+  }
+
+  function setStatus(id, cls, label, why){
+    var el = document.getElementById('tag-'+id);
+    el.className = 'tag ' + cls;
+    document.getElementById('st-'+id).textContent = label;
+    if(why !== undefined) document.getElementById('why-'+id).textContent = why;
+  }
+
+  function setBeat(n){
+    var beats = document.querySelectorAll('.beat');
+    beats.forEach(function(b){
+      var k = +b.getAttribute('data-b');
+      b.classList.toggle('active', k===n);
+      b.classList.toggle('done', k<n);
+    });
+  }
+
+  function tween(el, from, to, prefix){
+    if(RM){ el.textContent = prefix + to.toFixed(2); return; }
+    var t0 = performance.now();
+    (function step(now){
+      var p = Math.min((now-t0)/550, 1);
+      var v = from + (to-from)*(1-Math.pow(1-p,3));
+      el.textContent = prefix + v.toFixed(2);
+      if(p<1) requestAnimationFrame(step);
+    })(t0);
+  }
+
+  function money(){
+    var oldS = parseFloat($('#spentV').textContent.slice(1)) || 0;
+    var oldV = parseFloat($('#savedV').textContent.slice(1)) || 0;
+    tween($('#spentV'), oldS, spent, '$');
+    tween($('#savedV'), oldV, savedTotal, '$');
+    tween($('#leftV'), CAP-oldS, CAP-spent, '$');
+    $('#fill').style.width = 'calc(' + ((CAP-spent)/CAP*100).toFixed(2) + '% - 2px)';
+    $('#secV').textContent = secured + '/5';
+  }
+
+  function buy(id, swap){
+    var t = TAGS[id];
+    spent += t.price; savedTotal += t.saved; secured += 1;
+    results[id] = {ok:true, swap:!!swap};
+    setStatus(id, 'secured' + (swap?' swapped':''), 'Secured', t.why);
+    money();
+  }
+
+  /* ---------- sheets ---------- */
+  function showSheet(id){
+    $('#veil').classList.add('on');
+    $(id).classList.add('on');
+  }
+  function hideSheets(){
+    $('#veil').classList.remove('on');
+    $('#sheetAsk').classList.remove('on');
+    $('#sheetSwap').classList.remove('on');
+  }
+  function waitTap(){
+    return new Promise(function(res){
+      tapRes = res;
+      if(document.getElementById('auto').checked){
+        timers.push(setTimeout(function(){ answer('approve'); }, 1700));
+      }
+    });
+  }
+  window.answer = function(a){
+    if(!tapRes) return;
+    hideSheets();
+    var r = tapRes; tapRes = null; r(a);
+  };
+
+  /* ---------- report ---------- */
+  function report(){
+    setBeat(5);
+    var rep = $('#report'); rep.classList.add('on');
+    $('#rrows').innerHTML=''; $('#rtotal').innerHTML=''; $('#rstamp').textContent='';
+    var n=0, okCount=0;
+    ORDER.forEach(function(id){
+      var t=TAGS[id], r=results[id] || {ok:false};
+      var ic, rd, rn;
+      if(r.ok){
+        okCount++;
+        ic='🎁';
+        rd=t.src+' · '+t.eta+(r.swap?' · swap approved':'');
+        rn='$'+t.price.toFixed(2)+(t.saved>0?'<span class="sv">saved $'+t.saved.toFixed(2)+'</span>':'');
+      } else if(r.skip){
+        ic='⏸'; rd='skipped by you · digital fallback offered'; rn='—';
+      } else {
+        ic='🪨'; rd='blocked — reported, not overspent'; rn='—';
+      }
+      var row=document.createElement('div');
+      row.className='rrow';
+      row.innerHTML='<span class="ic">'+ic+'</span>'
+        +'<span><span class="rw">'+t.who+' — '+t.item+'</span><span class="rd">'+rd+'</span></span>'
+        +'<span class="rn">'+rn+'</span>';
+      $('#rrows').appendChild(row);
+      setTimeout(function(){ row.classList.add('in'); }, 200 + n*240);
+      n++;
+    });
+    setTimeout(function(){
+      $('#rhead').textContent = okCount+'/5 SECURED · ALL BEFORE DEC 25';
+      $('#rtotal').innerHTML = '<span>SPENT <b>$'+spent.toFixed(2)+'</b> of $'+CAP.toFixed(2)+'</span>'
+        +'<span class="sv">SAVED $'+savedTotal.toFixed(2)+'</span>'
+        +'<span>RECEIPTS <b>'+okCount+'</b></span>';
+      $('#rstamp').textContent = okCount+'/5 under the tree · merry christmas';
+    }, 200 + n*240 + 250);
+  }
+
+  /* ---------- the loop ---------- */
+  window.reset = function(){
+    token++; timers.forEach(clearTimeout); timers=[];
+    tapRes=null; hideSheets();
+    spent=0; savedTotal=0; secured=0; results={};
+    $('#report').classList.remove('on');
+    $('#spentV').textContent='$0.00'; $('#savedV').textContent='$0.00';
+    $('#leftV').textContent='$300.00'; $('#secV').textContent='0/5';
+    $('#fill').style.width='calc(100% - 2px)';
+    setBeat(-1);
+    renderTags();
+  };
+
+  window.run = async function(){
+    reset();
+    var my = ++token;
+    var auto = function(){ return document.getElementById('auto').checked; };
+
+    setBeat(0);
+    ORDER.forEach(function(id){
+      setStatus(id,'','On list','On the list — waiting for the brief.');
+    });
+    await sleep(2100); if(!alive(my)) return;
+
+    setBeat(1);
+    ORDER.forEach(function(id){
+      setStatus(id,'hunting','Hunting', TICKERS[id]);
+    });
+    await sleep(3400); if(!alive(my)) return;
+
+    setBeat(2);
+    ORDER.forEach(function(id){
+      var el=document.getElementById('tag-'+id);
+      el.classList.add('stacked');
+      setStatus(id,'hunting','Priced', TAGS[id].math);
+    });
+    await sleep(3400); if(!alive(my)) return;
+
+    setBeat(3);
+    ['dad','mom','sam','ava'].forEach(function(id){
+      setStatus(id,'picked','★ Picked', TAGS[id].why);
+    });
+    setStatus('office','blocked','Vetoed','Only quote arrives Dec 26 — after Christmas. Rescue…');
+    await sleep(2600); if(!alive(my)) return;
+
+    setBeat(4);
+    buy('dad');   await sleep(950); if(!alive(my)) return;
+    buy('sam');   await sleep(950); if(!alive(my)) return;
+    buy('ava');   await sleep(800); if(!alive(my)) return;
+
+    /* the ask — waits for a thumb */
+    setStatus('mom','asking','Asking','Policy says ask, not guess — store closes 20:00.');
+    showSheet('#sheetAsk');
+    var a1 = await waitTap(); if(!alive(my)) return;
+    if(a1==='approve'){ buy('mom'); }
+    else { results.mom={skip:true}; setStatus('mom','skipped','Skipped','Skipped by you — digital fallback offered before the deadline.'); }
+    await sleep(900); if(!alive(my)) return;
+
+    /* the rescue — waits for a thumb */
+    setStatus('office','rescue','Rescuing','Finding a plan B…');
+    await sleep(1700); if(!alive(my)) return;
+    showSheet('#sheetSwap');
+    var a2 = await waitTap(); if(!alive(my)) return;
+    if(a2==='approve'){ buy('office', true); }
+    else { results.office={skip:true}; setStatus('office','blocked','Blocked','Over budget at $19.58 — your call, not overspent.'); }
+    await sleep(800); if(!alive(my)) return;
+
+    report();
+  };
+
+  reset();
+})();
+</script>
+</body>
+</html>
