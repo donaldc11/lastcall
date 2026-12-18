@@ -1,6 +1,7 @@
 import os, requests
+from datetime import date, datetime, timezone
 from uagents import Agent, Context
-from models import HuntRequest, QuoteBatch
+from models import HuntRequest, QuoteBatch, Quote
 from peers import PREFIX
 import fixtures
 
