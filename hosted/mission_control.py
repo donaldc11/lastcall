@@ -1,5 +1,6 @@
 import json
 from asyncio import sleep
+import re
 from datetime import date, datetime, timedelta, timezone
 from time import time
 from uuid import uuid4
@@ -18,6 +19,7 @@ chat = Protocol(spec=chat_protocol_spec)
 SCOUT_TIMEOUT_S = 20
 SCOUT_EMPTY_GRACE_S = 45
 _ACTIVE_KEY = "lastcall:mission:v1:awaiting_scouts"
+_MISSION_CONTROL_ADDRESS = "agent1qd0mng50vrgd8rmjrw65lf3nsxrmf83u7p9fkmtn92yulmfhuazfqsh7t5c"
 
 
 class Session(Model):
@@ -200,11 +202,21 @@ def _status(st: Session, trace=True) -> str:
     return "\n".join(lines)
 
 
+def _normalize_chat_text(text: str) -> str:
+    # The ASI:One composer auto-prefixes messages to an agent with its own mention.
+    # Strip only this agent's exact address, never a different recipient's mention.
+    link = r"\[\s*@?Mission Control\s*\]\(https://asi1\.ai/ai/" + _MISSION_CONTROL_ADDRESS + r"\)"
+    mention = r"@" + _MISSION_CONTROL_ADDRESS
+    return re.sub(r"^\s*(?:" + link + "|" + mention + r")(?=\s|[:,]|$)[\s:,]*", "", text, count=1, flags=re.IGNORECASE).strip()
+
+
 @chat.on_message(ChatMessage)
 async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     ack = ChatAcknowledgement(timestamp=datetime.now(timezone.utc), acknowledged_msg_id=msg.msg_id)
-    text = " ".join(part.text for part in msg.content if isinstance(part, TextContent)).strip()
+    raw = " ".join(part.text for part in msg.content if isinstance(part, TextContent)).strip()
+    text = _normalize_chat_text(raw)
     if not text:
+        ctx.logger.info("LastCall chat envelope: no text content")
         await ctx.send(sender, ack)
         return
     current = ctx.storage.get(_sender_key(sender))
@@ -268,6 +280,9 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     lowered = text.lower()
     natural = not current and len(text.split()) >= 8 and any(k in lowered for k in ("gift", "shopping"))
     if not natural and lowered != start and not lowered.startswith(start + ":"):
+        has_status = "status" in lowered
+        has_at = "@" in raw
+        ctx.logger.info(f"LastCall unmatched text: contains_status={has_status}; contains_mention={has_at}; own_tag_removed={raw != text}")
         await ctx.send(sender, ack)
         return
     if lowered == start or lowered.startswith(start + ":"):
