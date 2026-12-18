@@ -57,6 +57,16 @@
     font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--dim);
     margin-top:10px;letter-spacing:.04em;
   }
+  .demoband{
+    font-family:'IBM Plex Mono',monospace;font-size:10.5px;letter-spacing:.16em;
+    text-transform:uppercase;color:var(--cran);border:1px dashed var(--cran);
+    border-radius:8px;padding:7px 12px;text-align:center;margin-bottom:20px;
+  }
+  .fx{
+    font-family:'IBM Plex Mono',monospace;font-size:9px;letter-spacing:.12em;
+    color:var(--dim);border:1px solid var(--line);border-radius:4px;
+    padding:1px 6px;text-transform:uppercase;white-space:nowrap;
+  }
 
   /* ---------- controls ---------- */
   .controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:18px 0 20px;}
@@ -78,6 +88,13 @@
   }
   .autopilot input{accent-color:var(--gold);width:16px;height:16px;cursor:pointer;}
   :focus-visible{outline:2px solid var(--gold);outline-offset:2px;}
+  .takebadge{
+    position:fixed;top:14px;right:14px;z-index:60;display:none;
+    font-family:'IBM Plex Mono',monospace;font-size:10px;letter-spacing:.14em;
+    color:var(--gold);border:1px dashed var(--gold);border-radius:8px;
+    padding:6px 10px;background:rgba(12,31,24,.92);text-transform:uppercase;
+  }
+  .takebadge.on{display:block;}
 
   /* ---------- ribbon meter (the signature) ---------- */
   .meterbox{margin-bottom:8px;}
@@ -183,8 +200,8 @@
   .stamp{
     position:absolute;right:118px;top:50%;
     transform:translateY(-50%) rotate(-8deg) scale(1.6);opacity:0;
-    font-family:'IBM Plex Mono',monospace;font-size:10.5px;font-weight:600;letter-spacing:.14em;
-    color:var(--ever-t);border:2px solid var(--ever-t);border-radius:6px;padding:3px 9px;
+    font-family:'IBM Plex Mono',monospace;font-size:9.5px;font-weight:600;letter-spacing:.1em;
+    color:var(--ever-t);border:2px solid var(--ever-t);border-radius:6px;padding:3px 8px;
     transition:transform .35s cubic-bezier(.34,1.56,.64,1),opacity .3s;pointer-events:none;
     text-transform:uppercase;background:rgba(12,31,24,.82);
   }
@@ -301,8 +318,11 @@
 </head>
 <body>
 <div id="snow" aria-hidden="true"></div>
+<div class="takebadge" id="takebadge">● auto-pilot take · demo data</div>
 
 <div class="wrap">
+
+  <div class="demoband" role="note">Demo data · no real purchases · payment simulated</div>
 
   <header>
     <div class="brandrow">
@@ -316,7 +336,7 @@
   <div class="controls">
     <button class="btn-run" id="runBtn" onclick="run()">Run the mission ▸</button>
     <button class="btn-ghost" onclick="reset()">Reset</button>
-    <label class="autopilot"><input type="checkbox" id="auto"> auto-pilot (records both taps)</label>
+    <label class="autopilot"><input type="checkbox" id="auto"> auto-pilot · backup take (answers both taps)</label>
   </div>
 
   <div class="meterbox">
@@ -350,7 +370,7 @@
     <div class="rstamp" id="rstamp"></div>
   </section>
 
-  <p class="footnote">Fixture data from the LastCall build kit · tax 8.75% · delivery gate: in hand by Dec 24 · payment simulated, state machine real.</p>
+  <p class="footnote">DEMO DATA · NO REAL PURCHASES · board mirrors fixtures.py (one source of truth) · tax 8.75% · delivery gate: in hand by Dec 24 · simulated receipts — the state machine is real, the payment is not.</p>
 </div>
 
 <!-- approval sheet: the ask -->
@@ -376,14 +396,14 @@
   <h3>Office white elephant</h3>
   <div class="vs">
     <div class="col orig">
-      <h4>Original</h4>
-      <span class="mono strike">12-in-1 gadget set · $19.58</span><br>
-      <span class="mono no">arrives Dec 26 ✕ after Christmas</span>
+      <h4>Original · Amazon</h4>
+      <span class="mono strike">12-in-1 gadget set · $18.00 + $1.58 tax = $19.58</span><br>
+      <span class="mono no">eta Dec 26 ✕ vetoed — 2 days past Dec 24</span>
     </div>
     <div class="col stand">
-      <h4>Stand-in</h4>
-      <span class="mono">Mini desk arcade · $9.78</span><br>
-      <span class="mono ok">pickup today ✓ · 4.6★</span>
+      <h4>Stand-in · Target</h4>
+      <span class="mono">Mini desk arcade · $8.99 + $0.79 tax = $9.78</span><br>
+      <span class="mono ok">in stock · pickup today ✓ · 4.6★</span>
     </div>
   </div>
   <div class="sheetbtns">
@@ -413,7 +433,7 @@
     }
   }
 
-  /* ---------- data (build-kit fixtures, tax 8.75%) ---------- */
+  /* ---------- data (mirrors fixtures.py — one source of truth for board, report, pitch) ---------- */
   var CAP = 300, TAGS = {
     dad:   {who:'Dad', item:'espresso machine', alloc:120, price:109.49, saved:30.80, n:3,
             why:'Target pickup · RedCard + Slickdeals stacked · beats Amazon by $30.80',
@@ -441,7 +461,7 @@
   var ORDER = ['dad','mom','sam','ava','office'];
 
   /* ---------- state ---------- */
-  var spent=0, savedTotal=0, secured=0, token=0, timers=[], tapRes=null, results={};
+  var spent=0, savedTotal=0, secured=0, token=0, animGen=0, timers=[], tapRes=null, results={};
   function sleep(ms){ return new Promise(function(r){ timers.push(setTimeout(r,ms)); }); }
   function alive(t){ return t===token; }
   var $ = function(s){ return document.querySelector(s); };
@@ -456,7 +476,8 @@
         + '<div class="tag-main"><span class="hole" aria-hidden="true"></span>'
         + '<div class="tag-top"><span class="who">'+t.who+'</span>'
         + '<span class="what">'+t.item+'</span>'
-        + '<span class="alloc">alloc $'+t.alloc.toFixed(0)+'</span></div>'
+        + '<span class="alloc">alloc $'+t.alloc.toFixed(0)+'</span>'
+        + '<span class="fx">fixture</span></div>'
         + '<div class="math">'+t.math+'</div>'
         + '<div class="why" id="why-'+id+'">On the list — waiting for the brief.</div>'
         + '</div>'
@@ -465,7 +486,7 @@
         + '<span class="price" id="pr-'+id+'">$'+t.price.toFixed(2)+'</span>'
         + '<span class="savedline" id="sv-'+id+'">'+(t.saved>0 ? 'saved $'+t.saved.toFixed(2) : 'best of '+t.n)+'</span>'
         + '</div>'
-        + '<span class="stamp" aria-hidden="true">paid · '+t.src+'</span>'
+        + '<span class="stamp" aria-hidden="true">simulated receipt · '+t.src+'</span>'
         + '</article>';
     });
     $('#stack').innerHTML = html;
@@ -488,9 +509,11 @@
   }
 
   function tween(el, from, to, prefix){
+    var gen = animGen;
     if(RM){ el.textContent = prefix + to.toFixed(2); return; }
     var t0 = performance.now();
     (function step(now){
+      if(gen !== animGen) return;               /* stale animation — cancelled on reset */
       var p = Math.min((now-t0)/550, 1);
       var v = from + (to-from)*(1-Math.pow(1-p,3));
       el.textContent = prefix + v.toFixed(2);
@@ -520,6 +543,8 @@
   function showSheet(id){
     $('#veil').classList.add('on');
     $(id).classList.add('on');
+    var btn = $(id).querySelector('.btn-approve, .btn-gold');
+    if(btn) setTimeout(function(){ btn.focus(); }, 60);   /* keyboard ready the moment it opens */
   }
   function hideSheets(){
     $('#veil').classList.remove('on');
@@ -539,9 +564,13 @@
     hideSheets();
     var r = tapRes; tapRes = null; r(a);
   };
+  document.addEventListener('keydown', function(e){
+    if(tapRes && e.key === 'Escape') answer('skip');   /* keyboard: Esc = skip */
+  });
 
   /* ---------- report ---------- */
   function report(){
+    var my = token;
     setBeat(5);
     var rep = $('#report'); rep.classList.add('on');
     $('#rrows').innerHTML=''; $('#rtotal').innerHTML=''; $('#rstamp').textContent='';
@@ -555,7 +584,11 @@
         rd=t.src+' · '+t.eta+(r.swap?' · swap approved':'');
         rn='$'+t.price.toFixed(2)+(t.saved>0?'<span class="sv">saved $'+t.saved.toFixed(2)+'</span>':'');
       } else if(r.skip){
-        ic='⏸'; rd='skipped by you · digital fallback offered'; rn='—';
+        ic = id==='office' ? '🪨' : '⏸';
+        rd = id==='office'
+          ? 'no substitute verified before Dec 24 — reported, not claimed'
+          : 'skipped by you · digital fallback offered';
+        rn='—';
       } else {
         ic='🪨'; rd='blocked — reported, not overspent'; rn='—';
       }
@@ -565,24 +598,28 @@
         +'<span><span class="rw">'+t.who+' — '+t.item+'</span><span class="rd">'+rd+'</span></span>'
         +'<span class="rn">'+rn+'</span>';
       $('#rrows').appendChild(row);
-      setTimeout(function(){ row.classList.add('in'); }, 200 + n*240);
+      timers.push(setTimeout(function(){ if(alive(my)) row.classList.add('in'); }, 200 + n*240));
       n++;
     });
-    setTimeout(function(){
-      $('#rhead').textContent = okCount+'/5 SECURED · ALL BEFORE DEC 25';
+    timers.push(setTimeout(function(){
+      if(!alive(my)) return;
+      $('#rhead').textContent = okCount+'/5 SECURED · DEMO DATA · NO REAL PURCHASES';
       $('#rtotal').innerHTML = '<span>SPENT <b>$'+spent.toFixed(2)+'</b> of $'+CAP.toFixed(2)+'</span>'
-        +'<span class="sv">SAVED $'+savedTotal.toFixed(2)+'</span>'
-        +'<span>RECEIPTS <b>'+okCount+'</b></span>';
-      $('#rstamp').textContent = okCount+'/5 under the tree · merry christmas';
-    }, 200 + n*240 + 250);
+        +'<span class="sv">SAVED $'+savedTotal.toFixed(2)+' vs the deals we beat</span>'
+        +'<span>SIM RECEIPTS <b>'+okCount+'</b></span>';
+      $('#rstamp').textContent = okCount===5
+        ? '5/5 under the tree · merry christmas'
+        : okCount+'/5 secured · the rest reported, not claimed';
+    }, 200 + n*240 + 250));
   }
 
   /* ---------- the loop ---------- */
   window.reset = function(){
-    token++; timers.forEach(clearTimeout); timers=[];
+    token++; animGen++; timers.forEach(clearTimeout); timers=[];
     tapRes=null; hideSheets();
     spent=0; savedTotal=0; secured=0; results={};
     $('#report').classList.remove('on');
+    var tb = document.getElementById('takebadge'); if(tb) tb.classList.remove('on');
     $('#spentV').textContent='$0.00'; $('#savedV').textContent='$0.00';
     $('#leftV').textContent='$300.00'; $('#secV').textContent='0/5';
     $('#fill').style.width='calc(100% - 2px)';
@@ -594,6 +631,8 @@
     reset();
     var my = ++token;
     var auto = function(){ return document.getElementById('auto').checked; };
+    var tb = document.getElementById('takebadge');
+    if(tb) tb.classList.toggle('on', auto());   /* backup take is labeled on screen */
 
     setBeat(0);
     ORDER.forEach(function(id){
@@ -619,7 +658,7 @@
     ['dad','mom','sam','ava'].forEach(function(id){
       setStatus(id,'picked','★ Picked', TAGS[id].why);
     });
-    setStatus('office','blocked','Vetoed','Only quote arrives Dec 26 — after Christmas. Rescue…');
+    setStatus('office','blocked','Vetoed','Amazon eta Dec 26 ✕ delivery gate — 2 days past Dec 24. Hunting a stand-in…');
     await sleep(2600); if(!alive(my)) return;
 
     setBeat(4);
@@ -641,7 +680,7 @@
     showSheet('#sheetSwap');
     var a2 = await waitTap(); if(!alive(my)) return;
     if(a2==='approve'){ buy('office', true); }
-    else { results.office={skip:true}; setStatus('office','blocked','Blocked','Over budget at $19.58 — your call, not overspent.'); }
+    else { results.office={skip:true}; setStatus('office','blocked','No proof','Could not verify before Dec 24 — reported, not claimed.'); }
     await sleep(800); if(!alive(my)) return;
 
     report();
