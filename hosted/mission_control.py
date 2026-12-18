@@ -15,6 +15,7 @@ import engines, fixtures, llm
 
 chat = Protocol(spec=chat_protocol_spec)
 SCOUT_TIMEOUT_S = 20
+SCOUT_EMPTY_GRACE_S = 45
 _ACTIVE_KEY = "lastcall:mission:v1:awaiting_scouts"
 
 
@@ -92,13 +93,19 @@ async def _hunt_timeout(ctx: Context):
     for mission_id, deadline in active.items():
         if deadline > now:
             continue
-        _track(ctx, mission_id)
         st = _load(ctx, mission_id)
         if not st or st.stacked:
+            _track(ctx, mission_id)
+            continue
+        quotes = [q for batch in st.quotes.values() for q in batch]
+        if not quotes and now < deadline + SCOUT_EMPTY_GRACE_S:
+            continue
+        _track(ctx, mission_id)
+        if not quotes:
+            await ctx.send(st.sender, _reply("No scout quotes arrived. No order was placed; try the mission again."))
             continue
         st.stacked = True
         _save(ctx, st)
-        quotes = [q for batch in st.quotes.values() for q in batch]
         await _stack(ctx, st, quotes)
         await ctx.send(st.sender, _reply("⏱ Scout timeout — stacking what landed."))
 
@@ -146,7 +153,6 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
         _track(ctx, current)
     ctx.storage.set(_sender_key(sender), mission_id)
     _save(ctx, st)
-    _track(ctx, mission_id, st.scout_deadline)
     await ctx.send(sender, _reply(
         f"🎯 Mission accepted: {len(items)} gifts, ${policy.budget_cap:.0f} cap, "
         f"everything in hand by {policy.deadline.isoformat()}. Hunting now — "
@@ -155,6 +161,9 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     for it in items:
         for scout in ("price_scout", "local_scout"):
             await ctx.send(peer(scout), HuntRequest(mission_id=mission_id, item=it, zip_code=zip_code))
+    current_state = _load(ctx, mission_id)
+    if current_state and not current_state.stacked:
+        _track(ctx, mission_id, time() + SCOUT_TIMEOUT_S)
 
 @agent.on_message(model=QuoteBatch)
 async def on_quotes(ctx: Context, sender: str, msg: QuoteBatch):
