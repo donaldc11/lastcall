@@ -10,9 +10,9 @@ lastcall/
 ├── models.py              ← shared types + wire messages
 ├── engines.py             ← true price · delivery gate · policy · ranking
 ├── llm.py                 ← ASI:One LLM calls (graceful fallback)
-├── peers.py               ← deterministic peer addressing
+├── peers.py               ← peer addressing: env vars (hosted) · seed-derived (local)
 ├── fixtures.py            ← the demo mission + quotes (real price bands)
-├── run_all.py             ← Bureau: all five agents in one terminal
+├── run_all.py             ← Bureau: all five agents in one terminal (LOCAL ONLY — Bureau is not allowed on hosted Agentverse)
 ├── demo.py                ← stage rehearsal: the 60-second loop, in-process
 └── agents/
     ├── mission_control.py ← user-facing · Chat Protocol · orchestrator
@@ -32,7 +32,7 @@ python run_all.py           # terminal 1 — all five agents up
 python demo.py              # terminal 2 — the 60-second stage loop
 ```
 
-**Agentverse / ASI:One:** `mission_control` runs with `mailbox=True` — on first start it prints a mailbox key. Paste it at agentverse.ai → Agent → Connect to link it, and it becomes discoverable on ASI:One with the Chat Protocol.
+**Agentverse / ASI:One:** `mission_control` runs with `mailbox=True` — on first start it prints a mailbox key. Paste it at agentverse.ai → Agent → Connect to link it, and it becomes discoverable on ASI:One with the Chat Protocol. **Hosted mode:** Agentverse assigns each agent's seed and address itself (your `seed=` is ignored), resets globals between invocations, and forbids Bureau — so peers come from env vars, state lives in Agent Storage, and `run_all.py`/`demo.py` stay local. See punch list §5.
 
 ## What's real vs simulated (the integrity contract)
 
@@ -41,8 +41,9 @@ python demo.py              # terminal 2 — the 60-second stage loop
 | True-price math, delivery gate, policy routing, budget brain | **Real code, unit-testable** |
 | Purchase state machine `cart → confirmed → paid → receipt` | **Real** |
 | Payment | **Simulated** — one marked line to swap for the Payment Protocol |
-| eBay / Best Buy / SerpAPI | **Live when keys present**, fixtures otherwise |
-| Off-price (Rack / TJ Maxx / Ross) | SerpAPI live for Rack+TJX online; Ross = Places + price bands, honestly labeled |
+| eBay | **Live read-only when `EBAY_APP_ID` is set** — timestamped, `live=True`, LIVE/FIXTURE stamped on every trace; fixtures otherwise |
+| Best Buy / SerpAPI / Places | **Not wired yet — fixtures only.** The board says DEMO DATA until a live quote lands |
+| Off-price (Rack / TJ Maxx / Ross) | Fixture price bands; SerpAPI wiring is a TODO, honestly labeled |
 | Rescue / substitutes | Real re-hunt through the same gates — never hallucinated SKUs |
 
 ---
@@ -132,6 +133,8 @@ class Quote(BaseModel):
     in_stock: bool = True
     source: Literal["serpapi", "ebay", "bestbuy", "places", "fixture"]
     is_substitute: bool = False        # True when born from a rescue
+    live: bool = False                 # True = live source · False = fixture
+    fetched_at: Optional[str] = None   # ISO timestamp — required on live quotes
 
 # ---------- wire messages ----------
 
@@ -149,11 +152,14 @@ class QuoteBatch(BaseModel):
 class StackRequest(BaseModel):
     mission_id: str
     quotes: list[Quote]
+    policy: Policy                      # the ACTIVE mission's policy — never a module default
+    allocations: dict[str, float]       # per-item allocation from the same mission
 
 class Decision(BaseModel):
     quote: Quote
     true_price: float
     saved_vs_sticker: float
+    saved_vs_field: float = 0.0        # vs the best deal we beat — one source of truth
     status: Literal["auto_buy", "ask", "rescue", "vetoed", "blocked"]
     reasons: list[str] = []
     trace: list[str] = []
@@ -166,6 +172,7 @@ class ExecuteRequest(BaseModel):
     mission_id: str
     picks: list[Decision]              # best per item, post-ranking
     policy: Policy
+    allocations: dict[str, float] = {} # item_id → allocation, from the ACTIVE mission
 
 class Purchase(BaseModel):
     item_id: str
@@ -173,6 +180,7 @@ class Purchase(BaseModel):
     retailer: str
     true_price: float
     saved_vs_sticker: float
+    saved_vs_field: float = 0.0
     state: Literal["cart", "confirmed", "paid", "receipt", "cancelled"]
     cancelable_until: Optional[datetime] = None
     paid_at: Optional[datetime] = None
@@ -243,6 +251,7 @@ def delivery_check(q: Quote, deadline: date) -> tuple[bool, str]:
 def route(q: Quote, policy: Policy) -> Decision:
     """The policy engine: auto-buy / ask / rescue / veto — never silent."""
     tp, trace = true_price(q)
+    trace.insert(0, "LIVE quote" if q.live else "FIXTURE quote")
     saved = round(q.sticker - tp, 2)
     reasons: list[str] = []
 
@@ -264,9 +273,6 @@ def route(q: Quote, policy: Policy) -> Decision:
         return Decision(quote=q, true_price=tp, saved_vs_sticker=saved,
                         status="ask", reasons=reasons, trace=trace)
 
-    if tp > q.allocation if hasattr(q, "allocation") else False:  # allocation set by caller
-        pass
-
     if unverified and policy.ask_on_unverified_discount:
         reasons.append(f"{len(unverified)} unverified discount(s) — policy says ask, not guess")
         return Decision(quote=q, true_price=tp, saved_vs_sticker=saved,
@@ -278,10 +284,34 @@ def route(q: Quote, policy: Policy) -> Decision:
 
 def route_with_allocation(q: Quote, policy: Policy, allocation: float) -> Decision:
     d = route(q, policy)
-    if d.status == "auto_buy" and d.true_price > allocation:
-        d.status = "rescue"
-        d.reasons.append(f"true price ${d.true_price:.2f} over allocation ${allocation:.2f} — hunting a stand-in")
+    if d.status == "auto_buy":
+        if q.is_substitute and policy.ask_on_substitution:
+            d.status = "ask"
+            d.reasons.append("substitution — policy says the human taps this one")
+        elif d.true_price > allocation:
+            d.status = "rescue"
+            d.reasons.append(f"true price ${d.true_price:.2f} over allocation ${allocation:.2f} — hunting a stand-in")
     return d
+
+def savings_vs_field(decisions: list[Decision], policy: Policy) -> dict[str, float]:
+    """One source of truth for 'SAVED': the winning true price minus the best
+    alternative that could also have made the deadline — or, for a rescue, the
+    vetoed original. Board, report and pitch all quote this number."""
+    by_item: dict[str, list[Decision]] = {}
+    for d in decisions:
+        by_item.setdefault(d.quote.item_id, []).append(d)
+    out: dict[str, float] = {}
+    for iid, ds in by_item.items():
+        winners = [d for d in ds if d.status in ("auto_buy", "ask")]
+        if not winners:
+            continue
+        best = min(d.true_price for d in winners)
+        alts = [d.true_price for d in ds
+                if d not in winners and delivery_check(d.quote, policy.deadline)[0]]
+        if not alts:                       # rescue: the vetoed original is the baseline
+            alts = [d.true_price for d in ds if d.status == "vetoed"]
+        out[iid] = round(max(alts) - best, 2) if alts else 0.0
+    return out
 
 def rank(decisions: list[Decision]) -> list[Decision]:
     return sorted(decisions, key=lambda d: (STATUS_ORDER[d.status], d.true_price))
@@ -302,17 +332,18 @@ def rescue_spec(item: ListItem) -> dict:
 def format_report(purchases, asks, blocked, spent, saved, cap) -> str:
     lines = ["🎁 MISSION REPORT", ""]
     for p in purchases:
-        lines.append(f"  ✓ {p.recipient:<8} {p.retailer:<18} ${p.true_price:>7.2f}   saved ${p.saved_vs_sticker:.2f}")
+        lines.append(f"  ✓ {p.recipient:<8} {p.retailer:<18} ${p.true_price:>7.2f}   "
+                     f"beat the field by ${p.saved_vs_field:.2f}")
     for a in asks:
         lines.append(f"  ⏸ {a.recipient:<8} awaiting your call: {a.text}")
     for b in blocked:
         lines.append(f"  🪨 {b.quote.item_id:<8} blocked — {'; '.join(b.reasons)}")
-    lines += ["", f"  SPENT ${spent:.2f} of ${cap:.2f}   SAVED ${saved:.2f}",
-              "  Receipts attached. Merry Christmas. 🎄"]
+    lines += ["", f"  SPENT ${spent:.2f} of ${cap:.2f}   SAVED ${saved:.2f} vs the deals we beat",
+              "  Simulated receipts — no real purchases. Merry Christmas. 🎄"]
     return "\n".join(lines)
 ```
 
-> Note: `route()` reads allocation via `route_with_allocation` — keep the odd `hasattr` line deleted if you clean up; it's a no-op guard.
+> Note: allocation is enforced in `route_with_allocation` — `route()` stays pure. Substitutes always ask when `policy.ask_on_substitution` is on, and `savings_vs_field` is the single definition of "SAVED" for board, report and pitch.
 
 ---
 
@@ -382,11 +413,14 @@ PREFIX = os.getenv("LC_SEED_PREFIX", "lastcall-winterhack-")
 NAMES = ["mission_control", "price_scout", "local_scout", "stacker", "gatekeeper"]
 
 def peer(name: str) -> str:
-    """Deterministic addressing: same name + seed prefix = same address, offline."""
-    env = os.getenv(f"LC_ADDR_{name.upper()}")
+    """Hosted-first addressing. Agentverse assigns seeds/addresses itself and
+    IGNORES Agent(seed=...) — so on hosted agents the real peer address must
+    come from the environment (set LC_ADDR_<NAME> in the deploy UI). The
+    seed-derived fallback serves local Bureau/demo runs only."""
+    env = os.getenv(f"LC_ADDR_{name.upper()}")          # e.g. LC_ADDR_STACKER=agent1q...
     if env:
         return env
-    return Agent(name=name, seed=PREFIX + name, endpoint=None).address
+    return Agent(name=name, seed=PREFIX + name, endpoint=None).address  # LOCAL ONLY
 ```
 
 ---
@@ -466,8 +500,9 @@ def substitute_quotes(item_id: str) -> list[Quote]:
 
 ```python
 import os, requests
+from datetime import date, datetime, timezone
 from uagents import Agent, Context
-from models import HuntRequest, QuoteBatch
+from models import HuntRequest, QuoteBatch, Quote
 from peers import PREFIX
 import fixtures
 
@@ -480,7 +515,8 @@ async def hunt(ctx: Context, sender: str, msg: HuntRequest):
     if msg.rescue_spec:                       # substitute hunt — same gates apply
         quotes = fixtures.substitute_quotes(msg.item.id)
 
-    # LIVE SOURCE: eBay Browse API when keyed (merge, don't replace)
+    # LIVE SOURCE: eBay Browse API when keyed — read-only, timestamped, labeled.
+    # No key → fixtures only, and every trace says FIXTURE.
     key = os.getenv("EBAY_APP_ID")
     if key and not msg.rescue_spec:
         try:
@@ -489,9 +525,31 @@ async def hunt(ctx: Context, sender: str, msg: HuntRequest):
                          "Content-Type": "application/x-www-form-urlencoded"},
                 data={"grant_type": "client_credentials",
                       "scope": "https://api.ebay.com/oauth/api_scope"}, timeout=10)
-            # TODO: GET /buy/browse/v1/item_summary/search?q=... — map to Quote(source="ebay")
+            tok.raise_for_status()
+            r = requests.get("https://api.ebay.com/buy/browse/v1/item_summary/search",
+                headers={"Authorization": f"Bearer {tok.json()['access_token']}"},
+                params={"q": msg.item.query, "limit": 3, "sort": "price"}, timeout=10)
+            r.raise_for_status()
+            for s in r.json().get("itemSummaries", [])[:3]:
+                ship_opts = s.get("shippingOptions") or [{}]
+                ship = float((ship_opts[0].get("shippingCost") or {}).get("value", 0) or 0)
+                eta = None
+                med = ship_opts[0].get("maxEstimatedDeliveryDate")
+                if med:
+                    try:
+                        eta = max((date.fromisoformat(str(med)[:10]) - date.today()).days, 0)
+                    except ValueError:
+                        eta = None
+                quotes.append(Quote(
+                    quote_id=f"ebay-{str(s.get('itemId'))[:12]}", item_id=msg.item.id,
+                    retailer="eBay", channel="online",
+                    sticker=float(s["price"]["value"]), shipping=ship, eta_days=eta,
+                    rating=4.4, source="ebay", live=True,
+                    fetched_at=datetime.now(timezone.utc).isoformat()))
+            ctx.logger.info(f"LIVE eBay · {len(quotes)} quotes · "
+                            f"{datetime.now(timezone.utc).isoformat()}")
         except Exception as e:
-            ctx.logger.warning(f"eBay live failed, fixtures carry the demo: {e}")
+            ctx.logger.warning(f"eBay live failed — fixtures carry the demo: {e}")
 
     ctx.logger.info(f"hunt {msg.item.id}: {len(quotes)} quotes")
     await ctx.send(sender, QuoteBatch(mission_id=msg.mission_id,
@@ -502,8 +560,9 @@ async def hunt(ctx: Context, sender: str, msg: HuntRequest):
 
 ```python
 import os, requests
+from datetime import date, datetime, timezone
 from uagents import Agent, Context
-from models import HuntRequest, QuoteBatch
+from models import HuntRequest, QuoteBatch, Quote
 from peers import PREFIX
 import fixtures
 
@@ -538,15 +597,14 @@ async def hunt(ctx: Context, sender: str, msg: HuntRequest):
 from uagents import Agent, Context
 from models import StackRequest, DecisionBatch
 from peers import PREFIX
-import engines, fixtures
+import engines
 
 agent = Agent(name="stacker", seed=PREFIX + "stacker", port=8003)
 
 @agent.on_message(model=StackRequest, replies={DecisionBatch})
 async def stack(ctx: Context, sender: str, msg: StackRequest):
-    policy = fixtures.DEMO_POLICY
-    alloc = {i.id: i.allocation for i in fixtures.DEMO_ITEMS}
-    decisions = [engines.route_with_allocation(q, policy, alloc.get(q.item_id, 10**9))
+    # The ACTIVE mission's policy + allocations arrive on the wire — no module defaults.
+    decisions = [engines.route_with_allocation(q, msg.policy, msg.allocations.get(q.item_id, 10**9))
                  for q in msg.quotes]
     ranked = engines.rank(decisions)
     for d in ranked[:3]:
@@ -559,83 +617,148 @@ async def stack(ctx: Context, sender: str, msg: StackRequest):
 ```python
 from datetime import datetime, timedelta
 from uagents import Agent, Context
-from models import ExecuteRequest, ApprovalResponse, ExecutionReport, Purchase
+from models import (ExecuteRequest, ApprovalRequest, ApprovalResponse,
+                    ExecutionReport, Purchase, Decision)
+from engines import delivery_check
 from peers import PREFIX
 
 agent = Agent(name="gatekeeper", seed=PREFIX + "gatekeeper", port=8004)
 
-_pending: dict[str, dict] = {}   # mission_id → {picks, policy, purchases, asks, blocked}
+_pending: dict[str, dict] = {}    # mission_id → mission state
+_decided: set[str] = set()        # "mission_id:item_id" — each decision accepted ONCE
 
-def _buy(d) -> Purchase:
+def _buy(d: Decision) -> Purchase:
     """Real state machine. Payment is the ONE simulated line — swap in the
     Payment Protocol (or a retailer API) there and everything else stands."""
     p = Purchase(item_id=d.quote.item_id, recipient=d.quote.item_id,
                  retailer=d.quote.retailer, true_price=d.true_price,
-                 saved_vs_sticker=d.saved_vs_sticker, state="cart")
+                 saved_vs_sticker=d.saved_vs_sticker,
+                 saved_vs_field=d.saved_vs_field, state="cart")
     p.state = "confirmed"                                   # order placed
     p.state = "paid"                                        # ← PAYMENT SIMULATED
     p.paid_at = datetime.utcnow()
     p.cancelable_until = p.paid_at + timedelta(minutes=15)  # undo window
-    p.state = "receipt"
+    p.state = "receipt"                                     # simulated receipt
     return p
+
+def _ask_kind(d: Decision, policy) -> str:
+    if d.quote.is_substitute:
+        return "substitution"
+    if any(not x.verified for x in d.quote.discounts):
+        return "unverified_discount"
+    if d.quote.channel == "in_store" and d.quote.store_closes_in_hours is not None \
+            and d.quote.store_closes_in_hours < policy.tight_pickup_hours:
+        return "tight_pickup"
+    return "over_allocation"
+
+def _ask_text(d: Decision) -> str:
+    q = d.quote
+    eta = "pickup today" if q.pickup_today else f"eta {q.eta_days}d"
+    return f"{q.retailer} · {q.channel} · true ${d.true_price:.2f} · {eta} — approve or skip?"
+
+def _recheck(d: Decision, st: dict) -> tuple[bool, str]:
+    """The gates re-run AT APPROVAL TIME: allocation · remaining cap · deadline."""
+    policy = st["policy"]
+    reserve = policy.budget_cap * policy.reserve_pct
+    item_alloc = st["allocations"].get(d.quote.item_id, float("inf"))
+    if d.true_price > item_alloc:
+        return False, f"${d.true_price:.2f} over allocation ${item_alloc:.2f}"
+    if st["spent"] + d.true_price > policy.budget_cap - reserve:
+        return False, "would breach the remaining cap"
+    ok, why = delivery_check(d.quote, policy.deadline)
+    if not ok:
+        return False, why
+    return True, "gates re-passed at approval"
 
 @agent.on_message(model=ExecuteRequest, replies={ExecutionReport})
 async def execute(ctx: Context, sender: str, msg: ExecuteRequest):
     st = _pending.setdefault(msg.mission_id,
-        {"picks": msg.picks, "policy": msg.policy, "purchases": [],
-         "asks": [], "blocked": [], "spent": 0.0, "saved": 0.0})
+        {"picks": msg.picks, "policy": msg.policy, "allocations": msg.allocations,
+         "purchases": [], "asks": [], "blocked": [], "spent": 0.0, "saved": 0.0})
     reserve = msg.policy.budget_cap * msg.policy.reserve_pct
 
     for d in msg.picks:
+        key = f"{msg.mission_id}:{d.quote.item_id}"
         if d.status == "auto_buy":
+            if key in _decided:                 # replay / double-fire → no double spend
+                continue
+            _decided.add(key)
             if st["spent"] + d.true_price <= msg.policy.budget_cap - reserve:
                 p = _buy(d)
                 st["purchases"].append(p)
                 st["spent"] += p.true_price
-                st["saved"] += max(d.saved_vs_sticker, 0.0)
+                st["saved"] += max(d.saved_vs_field, 0.0)
             else:
                 d.status = "blocked"
                 d.reasons.append("would breach the cap — reporting, not overspending")
                 st["blocked"].append(d)
         elif d.status == "ask":
-            st["asks"].append(d)
+            st["asks"].append(ApprovalRequest(  # ApprovalRequest objects, not Decisions
+                mission_id=msg.mission_id, item_id=d.quote.item_id,
+                recipient=d.quote.item_id, kind=_ask_kind(d, msg.policy),
+                text=_ask_text(d), decision=d))
         elif d.status in ("vetoed", "rescue", "blocked"):
             st["blocked"].append(d)
 
-    await ctx.send(sender, ExecutionReport(
-        mission_id=msg.mission_id, purchases=st["purchases"], asks=st["asks"],
-        blocked=st["blocked"], spent=st["spent"], saved=st["saved"],
-        complete=not st["asks"]))
+    await ctx.send(sender, _report(msg.mission_id, st))
 
 @agent.on_message(model=ApprovalResponse)
 async def on_approval(ctx: Context, sender: str, msg: ApprovalResponse):
     st = _pending.get(msg.mission_id)
     if not st:
         return
-    st["asks"] = [a for a in st["asks"] if a.quote.item_id != msg.item_id]
+    key = f"{msg.mission_id}:{msg.item_id}"
+    if key in _decided:                         # double tap / stale retry → logged no-op
+        ctx.logger.warning(f"duplicate decision for {key} — ignored")
+        return
+    _decided.add(key)
+    ask = next((a for a in st["asks"] if a.item_id == msg.item_id), None)
+    st["asks"] = [a for a in st["asks"] if a.item_id != msg.item_id]
+    if ask is None:
+        return
     if msg.approved:
-        d = next((a for a in st["asks"] if a.quote.item_id == msg.item_id), None) \
-            or next((p for p in st["picks"] if p.quote.item_id == msg.item_id), None)
-        if d:
-            p = _buy(d)
+        ok, why = _recheck(ask.decision, st)    # allocation · cap · deadline, NOW
+        if ok:
+            p = _buy(ask.decision)
             st["purchases"].append(p)
             st["spent"] += p.true_price
-            st["saved"] += max(d.saved_vs_sticker, 0.0)
-    await ctx.send(sender, ExecutionReport(
-        mission_id=msg.mission_id, purchases=st["purchases"], asks=st["asks"],
+            st["saved"] += max(ask.decision.saved_vs_field, 0.0)
+        else:
+            ask.decision.status = "blocked"
+            ask.decision.reasons.append(why)
+            st["blocked"].append(ask.decision)
+    else:
+        ask.decision.status = "vetoed"
+        ask.decision.reasons.append("skipped by the human — reported, not claimed")
+        st["blocked"].append(ask.decision)
+    await ctx.send(sender, _report(msg.mission_id, st))
+
+def _report(mission_id: str, st: dict) -> ExecutionReport:
+    return ExecutionReport(
+        mission_id=mission_id, purchases=st["purchases"], asks=st["asks"],
         blocked=st["blocked"], spent=st["spent"], saved=st["saved"],
-        complete=not st["asks"]))
+        complete=not st["asks"])
+
+def reset() -> None:
+    """Demo/test hook: clear every mission — zero carryover spend between runs."""
+    _pending.clear()
+    _decided.clear()
+
+# HOSTED: _pending/_decided are module state — they die between invocations.
+# Move both into ctx.storage (JSON-serialised), keyed by mission_id;
+# reset() clears those keys instead.
 ```
 
 ## agents/mission_control.py
 
 ```python
+import asyncio
 from datetime import date
 from uagents import Agent, Context, Protocol
 from uagents_core.contrib.protocols.chat import (
     chat_protocol_spec, ChatMessage, TextContent, StartSessionContent, EndSessionContent)
 from models import (HuntRequest, QuoteBatch, StackRequest, DecisionBatch,
-                    ExecuteRequest, ExecutionReport, ApprovalResponse, Mission, ListItem, Policy)
+                    ExecuteRequest, ExecutionReport, ApprovalResponse, ListItem, Policy)
 from peers import peer, PREFIX
 import engines, fixtures, llm
 
@@ -644,9 +767,31 @@ agent = Agent(name="mission_control", seed=PREFIX + "mission_control",
 
 chat = Protocol(spec=chat_protocol_spec, replica=True)
 _sessions: dict[str, dict] = {}    # sender → mission state
+SCOUT_TIMEOUT_S = 20               # both scouts or this — then stack what landed
 
 def _reply(text: str) -> ChatMessage:
     return ChatMessage(text_content=[TextContent(type="text", content=text)])
+
+def _allocations(st: dict) -> dict:
+    return {i.id: i.allocation for i in st["items"]}
+
+async def _stack(ctx: Context, st: dict, quotes: list):
+    """One dispatch per phase — never re-fires as quotes trickle in."""
+    if not quotes or st["stacked_lock"] == st["phase"]:
+        return
+    st["stacked_lock"] = st["phase"]
+    await ctx.send(peer("stacker"), StackRequest(
+        mission_id=st["mission_id"], quotes=quotes,
+        policy=st["policy"], allocations=_allocations(st)))   # ACTIVE mission's policy
+
+async def _hunt_timeout(ctx: Context, sender: str, mission_id: str):
+    await asyncio.sleep(SCOUT_TIMEOUT_S)
+    st = _sessions.get(sender)
+    if not st or st["mission_id"] != mission_id or st["stacked"]:
+        return
+    st["stacked"] = True
+    await ctx.send(sender, _reply("⏱ Scout timeout — stacking what landed."))
+    await _stack(ctx, st, [q for v in st["quotes"].values() for q in v])
 
 @chat.on_message(ChatMessage)
 async def on_user(ctx: Context, sender: str, msg: ChatMessage):
@@ -656,6 +801,17 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     if sender not in _sessions:
         await ctx.send(sender, ChatMessage(text_content=[StartSessionContent()]))
 
+    # ── APPROVALS FIRST: a pending ask consumes APPROVE/SKIP before any new brief ──
+    st = _sessions.get(sender)
+    word = text.lower().strip(" !.")
+    if st and st["pending_ask"] and word in ("approve", "skip"):
+        item_id = st["pending_ask"]
+        st["pending_ask"] = None                 # consumed once — no replay
+        await ctx.send(peer("gatekeeper"), ApprovalResponse(
+            mission_id=st["mission_id"], item_id=item_id, approved=(word == "approve")))
+        return
+
+    # ── new mission ──
     brief = llm.parse_brief(text)     # None → deterministic fallback below
     if brief:
         items = [ListItem(**i) for i in brief["items"]]
@@ -666,7 +822,10 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
 
     mission_id = f"m-{len(_sessions)}-{sender[:6]}"
     _sessions[sender] = {"mission_id": mission_id, "items": items, "policy": policy,
-                         "quotes": {}, "decisions": {}, "sender": sender, "rescues": set()}
+                         "quotes": {}, "batches": {}, "decisions": {}, "sender": sender,
+                         "rescues": set(), "declined": set(),
+                         "stacked": False, "stacked_lock": None, "phase": 0,
+                         "pending_ask": None}
     await ctx.send(sender, _reply(
         f"🎯 Mission accepted: {len(items)} gifts, ${policy.budget_cap:.0f} cap, "
         f"everything in hand by {policy.deadline.isoformat()}. Hunting now — "
@@ -675,6 +834,7 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     for it in items:
         for scout in ("price_scout", "local_scout"):
             await ctx.send(peer(scout), HuntRequest(mission_id=mission_id, item=it, zip_code=zip_code))
+    asyncio.ensure_future(_hunt_timeout(ctx, sender, mission_id))
 
 @agent.on_message(model=QuoteBatch)
 async def on_quotes(ctx: Context, sender: str, msg: QuoteBatch):
@@ -682,41 +842,77 @@ async def on_quotes(ctx: Context, sender: str, msg: QuoteBatch):
     if not st:
         return
     st["quotes"].setdefault(msg.item_id, []).extend(msg.quotes)
-    expected = 2 * len(st["items"])
-    got = sum(len(v) > 0 for v in st["quotes"].values())
-    if len(st["quotes"]) >= len(st["items"]) and got >= 1:
-        await ctx.send(peer("stacker"), StackRequest(
-            mission_id=msg.mission_id, quotes=[q for v in st["quotes"].values() for q in v]))
+
+    if msg.item_id in st["rescues"]:             # substitute quotes → re-stack one item
+        subs = [q for q in st["quotes"][msg.item_id] if q.is_substitute]
+        if subs:
+            await _stack(ctx, st, subs)
+        elif msg.item_id not in st["declined"]:  # no substitute found → honest decline
+            st["declined"].add(msg.item_id)
+            item = next(i for i in st["items"] if i.id == msg.item_id)
+            await ctx.send(st["sender"], _reply(
+                f"🪨 {item.recipient}: could not verify before "
+                f"{st['policy'].deadline.isoformat()} — reported, not claimed."))
+        return
+
+    st["batches"][msg.item_id] = st["batches"].get(msg.item_id, 0) + 1
+    if st["stacked"]:
+        return
+    # wait for BOTH scouts per item — or the timeout fires first
+    if all(st["batches"].get(i.id, 0) >= 2 for i in st["items"]):
+        st["stacked"] = True
+        await _stack(ctx, st, [q for v in st["quotes"].values() for q in v])
 
 @agent.on_message(model=DecisionBatch)
 async def on_decisions(ctx: Context, sender: str, msg: DecisionBatch):
     st = next((s for s in _sessions.values() if s["mission_id"] == msg.mission_id), None)
     if not st:
         return
+    user = st["sender"]
     by_item: dict[str, list] = {}
     for d in msg.decisions:
+        st["decisions"].setdefault(d.quote.item_id, []).append(d)
         by_item.setdefault(d.quote.item_id, []).append(d)
 
     picks = []
     for item_id, ds in by_item.items():
         best = engines.best_for_item(ds)
-        if best is None:                       # everything vetoed → RESCUE
+        if best is None:
             item = next(i for i in st["items"] if i.id == item_id)
-            if item_id not in st["rescues"]:
-                st["rescues"].add(item_id)
-                spec = llm.rescue_spec(item.query, item.allocation) or engines.rescue_spec(item)
-                await ctx.send(sender, _reply(
-                    f"🔄 {item.recipient}'s pick can't make it — finding a stand-in "
-                    f"that's in budget and lands by {st['policy'].deadline.isoformat()}…"))
-                await ctx.send(peer("price_scout"), HuntRequest(
-                    mission_id=msg.mission_id, item=item,
-                    zip_code="94103", rescue_spec=spec))
+            if item_id in st["rescues"]:
+                if item_id not in st["declined"]:     # honest decline — once, no loop
+                    st["declined"].add(item_id)
+                    await ctx.send(user, _reply(
+                        f"🪨 {item.recipient}: could not verify before "
+                        f"{st['policy'].deadline.isoformat()} — reported, not claimed."))
+                continue
+            st["rescues"].add(item_id)                # everything vetoed → RESCUE
+            st["phase"] += 1
+            spec = llm.rescue_spec(item.query, item.allocation) or engines.rescue_spec(item)
+            await ctx.send(user, _reply(
+                f"🔄 {item.recipient}'s pick can't make it — finding a stand-in "
+                f"that's in budget and lands by {st['policy'].deadline.isoformat()}…"))
+            await ctx.send(peer("price_scout"), HuntRequest(
+                mission_id=msg.mission_id, item=item,
+                zip_code="94103", rescue_spec=spec))
             continue
+        if best.quote.is_substitute:                  # the evidence, on the record
+            q = best.quote
+            await ctx.send(user, _reply(
+                f"🔄 Stand-in verified: {q.retailer} · ${best.true_price:.2f} landed · "
+                f"{'pickup today' if q.pickup_today else f'eta {q.eta_days}d'} · "
+                f"passes every gate — approve to buy."))
         picks.append(best)
 
     if picks:
+        # one source of truth for SAVED — the same number the board and pitch quote
+        savings = engines.savings_vs_field(
+            [d for ds in st["decisions"].values() for d in ds], st["policy"])
+        for p in picks:
+            p.saved_vs_field = savings.get(p.quote.item_id, 0.0)
         await ctx.send(peer("gatekeeper"), ExecuteRequest(
-            mission_id=msg.mission_id, picks=picks, policy=st["policy"]))
+            mission_id=msg.mission_id, picks=picks, policy=st["policy"],
+            allocations=_allocations(st)))
 
 @agent.on_message(model=ExecutionReport)
 async def on_report(ctx: Context, sender: str, msg: ExecutionReport):
@@ -724,6 +920,7 @@ async def on_report(ctx: Context, sender: str, msg: ExecutionReport):
     if not st:
         return
     user = st["sender"]
+    st["pending_ask"] = msg.asks[0].item_id if msg.asks else None   # persisted until answered
     for a in msg.asks:
         await ctx.send(user, _reply(f"⏸ {a.text}  — reply APPROVE or SKIP"))
     if msg.complete:
@@ -732,21 +929,12 @@ async def on_report(ctx: Context, sender: str, msg: ExecutionReport):
             st["policy"].budget_cap)))
         await ctx.send(user, ChatMessage(text_content=[EndSessionContent()]))
 
-@chat.on_message(ChatMessage)  # approvals arrive as plain chat text
-async def on_approval_text(ctx: Context, sender: str, msg: ChatMessage):
-    text = " ".join(getattr(c, "content", "") for c in msg.text_content).strip().lower()
-    st = _sessions.get(sender)
-    if not st or text not in ("approve", "skip"):
-        return
-    pending = st.get("pending_ask")
-    if pending:
-        await ctx.send(peer("gatekeeper"), ApprovalResponse(
-            mission_id=st["mission_id"], item_id=pending, approved=(text == "approve")))
-
 agent.include(chat, publish_manifest=True)
 ```
 
-> The ask→approval round-trip needs the pending item id carried through `ExecutionReport.asks` → store `st["pending_ask"] = asks[0].item_id` in `on_report`. One line — left explicit so the flow is auditable.
+> Approval round-trip: `on_report` persists `st["pending_ask"]`; the next user message saying APPROVE/SKIP is routed to gatekeeper *before* any new mission is parsed. One decision per mission/item — gatekeeper enforces it idempotently.
+>
+> **Hosted:** `_sessions` is module state — it dies between invocations. Move it to `ctx.storage` (key = sender; values `model_dump()`ed on write, `model_validate()`d on read). And match the official chat example: `msg.content`, ack with `ChatAcknowledgement(acknowledged_msg_id=msg.msg_id)`, a `create_text_chat()` helper, explicit `StartSessionContent`/`EndSessionContent`/`TextContent` branches, plus an `on_message(ChatAcknowledgement)` handler.
 
 ---
 
@@ -773,32 +961,49 @@ if __name__ == "__main__":
 ## demo.py — the 60-second stage rehearsal
 
 ```python
-"""In-process rehearsal of the six-beat loop. Same engines, same state machine,
-same fixtures the live fleet uses — this is what runs if venue wifi dies."""
-import time
-from datetime import date
+"""In-process rehearsal of the six-beat loop. Same engines, same gatekeeper
+state machine, same fixtures the live fleet uses — this is what runs if the
+venue wifi dies.
+
+DEMO DATA / NO REAL PURCHASES: every total below is read back from
+gatekeeper's state machine — including the decline path. Nothing hard-coded."""
+import asyncio, time
 import engines, fixtures
-from models import ExecuteRequest, Policy
+from models import ExecuteRequest, ApprovalResponse
+from agents import gatekeeper
+
+BANNER = "DEMO DATA / NO REAL PURCHASES — simulated receipts only"
 
 BEATS = [
     (0,  "1 · THE BRIEF   — 5 gifts · $300 cap · auto-buy within allocation · Dec 24"),
     (6,  "2 · THE HUNT    — SerpAPI ✓ · eBay ✓ · Best Buy local ✓ · off-price rack ✓"),
     (14, "3 · THE STACK   — true price plays out line by line"),
-    (30, "4 · THE DECIDE  — rank · gate · allocate"),
-    (40, "5 · THE EXECUTE — auto-buys fire · asks queue · rescue offers the stand-in"),
-    (52, "6 · THE PROOF   — mission report"),
+    (30, "4 · THE DECIDE  — rank · gate · allocate · the Dec 24 veto"),
+    (40, "5 · THE EXECUTE — state machine buys · asks queue · rescue on the table"),
+    (52, "6 · THE PROOF   — mission report, totals from the state machine"),
 ]
 
+class _Ctx:
+    class _L:
+        def info(self, m): print("      [gatekeeper] " + m)
+        def warning(self, m): print("      [gatekeeper] " + m)
+    logger = _L()
+    async def send(self, *a, **k): pass
+
+def _run(coro):
+    asyncio.run(coro)
+
 def main(auto_approve=True):
+    gatekeeper.reset()                       # fresh state machine — zero carryover
     t0 = time.time()
     def beat(n):
-        target = BEATS[n][0]
-        wait = t0 + target - time.time()
+        wait = t0 + BEATS[n][0] - time.time()
         if wait > 0:
             time.sleep(wait)
         print(f"\n[{BEATS[n][1]}]")
 
     beat(0)
+    print(f"   {BANNER}")
     for it in fixtures.DEMO_ITEMS:
         print(f"   🎁 {it.recipient:<7} {it.query:<22} alloc ${it.allocation:>6.2f}")
 
@@ -809,10 +1014,11 @@ def main(auto_approve=True):
 
     beat(2)
     alloc = {i.id: i.allocation for i in fixtures.DEMO_ITEMS}
+    policy = fixtures.DEMO_POLICY
     decisions = []
     for iid, qs in quotes.items():
         for q in qs:
-            d = engines.route_with_allocation(q, fixtures.DEMO_POLICY, alloc[iid])
+            d = engines.route_with_allocation(q, policy, alloc[iid])
             decisions.append(d)
             if d.quote.retailer in ("Target", "Nordstrom Rack", "eBay", "Amazon"):
                 print(f"   {iid:<7} {d.quote.retailer:<16} ${d.true_price:>7.2f} → {d.status}")
@@ -827,43 +1033,58 @@ def main(auto_approve=True):
         if best:
             picks.append(best)
             print(f"   ★ {iid:<7} {best.quote.retailer} ${best.true_price:.2f} ({best.status})")
-        elif iid not in ("office",):
-            print(f"   ✗ {iid:<7} no passing quote — rescue")
+        else:
+            vetoed = next((d for d in ds if d.status == "vetoed"), None)
+            if vetoed:
+                print(f"   ✗ VETO  {iid:<7} {vetoed.quote.retailer} ${vetoed.quote.sticker:.2f}"
+                      f" · eta {vetoed.quote.eta_days}d → lands Dec 26 ✕ 2 days past Dec 24")
+
+    # one source of truth for SAVED — the same helper the live fleet uses
+    savings = engines.savings_vs_field(decisions, policy)
+    for p in picks:
+        p.saved_vs_field = savings.get(p.quote.item_id, 0.0)
 
     beat(4)
-    req = ExecuteRequest(mission_id="demo", picks=picks, policy=fixtures.DEMO_POLICY)
-    from agents.gatekeeper import execute, _pending
-    import asyncio
-    report = asyncio.get_event_loop().run_until_complete(_fake_ctx_execute(req))
-    for p in report.purchases:
-        print(f"   ✓ SECURED {p.recipient:<7} {p.retailer:<16} ${p.true_price:>7.2f}  [{p.state}]")
-    for a in report.asks:
-        print(f"   ⏸ ASK     {a.quote.item_id:<7} {a.text}")
+    _run(gatekeeper.execute(_Ctx(), "demo", ExecuteRequest(
+        mission_id="demo", picks=picks, policy=policy, allocations=alloc)))
+    st = gatekeeper._pending["demo"]
+    for p in st["purchases"]:
+        print(f"   ✓ SECURED {p.item_id:<7} {p.retailer:<16} ${p.true_price:>7.2f}  [simulated receipt]")
+    for a in list(st["asks"]):
+        print(f"   ⏸ ASK     {a.item_id:<7} {a.text}")
         if auto_approve:
+            _run(gatekeeper.on_approval(_Ctx(), "demo",
+                ApprovalResponse(mission_id="demo", item_id=a.item_id, approved=True)))
             print("      → approved (stage tap)")
-    for b in report.blocked:
-        print(f"   🪨 {b.quote.item_id:<7} {'; '.join(b.reasons)}")
-    # rescue beat
-    print("   🔄 RESCUE  office: exact pick vetoed (Dec 26) → stand-in mini desk arcade $9.78, Dec 22 ✓")
-    print("      → swap approved (stage tap) → bought")
+        else:
+            print("      → (auto_approve=False films the skip path: reported, zero spend)")
+
+    # the rescue — same state machine, same gates, same savings math
+    subs = [engines.route_with_allocation(q, policy, alloc["office"])
+            for q in fixtures.substitute_quotes("office")]
+    best = engines.best_for_item(subs)
+    if best:
+        q = best.quote
+        office_ds = [d for d in decisions if d.quote.item_id == "office"] + subs
+        best.saved_vs_field = engines.savings_vs_field(office_ds, policy).get("office", 0.0)
+        print(f"   🔄 RESCUE office → {q.retailer} · ${best.true_price:.2f} landed"
+              f" · {'pickup today' if q.pickup_today else f'eta {q.eta_days}d'} · 4.6★"
+              f" · beats the vetoed original by ${best.saved_vs_field:.2f}")
+        _run(gatekeeper.execute(_Ctx(), "demo", ExecuteRequest(
+            mission_id="demo", picks=[best], policy=policy, allocations=alloc)))
+        if auto_approve:
+            _run(gatekeeper.on_approval(_Ctx(), "demo",
+                ApprovalResponse(mission_id="demo", item_id="office", approved=True)))
+            print("      → swap approved (stage tap)")
+    else:
+        print("   🪨 could not verify before Dec 24 — reported, not claimed")
 
     beat(5)
-    spent = sum(p.true_price for p in report.purchases) + 9.78
-    saved = sum(max(p.saved_vs_sticker, 0) for p in report.purchases) + 9.80
-    print(engines.format_report(report.purchases, [], [], spent, saved, 300.0))
-    print(f"\n   loop time: {time.time()-t0:.1f}s")
-
-async def _fake_ctx_execute(req):
-    from agents.gatekeeper import execute
-    class Ctx:
-        def __init__(self): self.storage = {}
-        async def send(self, *a, **k): pass
-    await execute(Ctx(), "demo", req)
-    st = _pending["demo"]
-    from models import ExecutionReport
-    return ExecutionReport(mission_id="demo", purchases=st["purchases"], asks=st["asks"],
-                           blocked=st["blocked"], spent=st["spent"], saved=st["saved"],
-                           complete=not st["asks"])
+    st = gatekeeper._pending["demo"]         # totals READ BACK — never hard-coded
+    print(engines.format_report(st["purchases"], st["asks"], st["blocked"],
+                                st["spent"], st["saved"], policy.budget_cap))
+    print(f"\n   {BANNER}")
+    print(f"   loop time: {time.time()-t0:.1f}s")
 
 if __name__ == "__main__":
     main()
@@ -882,8 +1103,105 @@ if __name__ == "__main__":
 7. **18:30** — Dress rehearsal + record `demo.py` as the backup video.
 8. **19:30** — Submit: GitHub + demo video + Agentverse links of all five agents.
 
+## Punch list — 6 PM demo hardening (from review)
+
+### 1 · Make the two approvals real
+- **mission_control**: route `APPROVE`/`SKIP` **before** starting a new mission; persist the pending approval (`st["pending_ask"]`) so a restart can't orphan it.
+- **gatekeeper**: emit `ApprovalRequest` objects (not `Decision`); accept each mission/item decision **once** (idempotency key `mission_id:item_id`); on approval **recheck** allocation, remaining cap, and the Dec 24 delivery deadline before buying.
+- Test matrix: approve · skip · double-tap · reset → **no duplicate receipt, no double spend**.
+- **demo.py**: totals must come from the same gatekeeper state machine — delete the hard-coded `+ 9.78 / + 9.80` rescue spend.
+
+### 2 · Make the Dec 24 veto the centerpiece
+- Show the original arriving **Dec 26** (vetoed), then **one** valid substitute with source, landed price, and pickup/delivery evidence.
+- If no substitute passes the gate: show **"could not verify before Dec 24"** — never claim success.
+- **stacker**: use the **active mission's** deadline and allocations, not `DEMO_POLICY`.
+- Wait for **both scouts or an explicit timeout** before dispatching execution — never fire per-arrival.
+
+### 3 · Be honest about what's live
+- eBay / Best Buy / SerpAPI paths return **no live quotes yet**; board is a static fixture; **no payment happened**.
+- If a key exists: wire **one read-only verified quote end to end** with timestamp, source, and a **Live/Fixture** label.
+- Banner at top: **"DEMO DATA / NO REAL PURCHASES"**; replace "PAID" stamps with **"Simulated receipt."**
+- Drive board, report, and pitch from **one data source**, including the decline path.
+
+### 4 · Keep the stage flow short
+- Start → budget + deadline → one tap (tight pickup) → one tap (substitute) → item-by-item proof.
+- Taps and keyboard focus work **the moment a card opens**; cancel stale animations on reset.
+- Record a 2–3 min backup with **auto-pilot clearly labeled**.
+- Only if Runware is confirmed AND the core works: a labeled generated gift-reveal card for a late or substituted gift. Generated media is never retailer proof.
+
+### 5 · Deploy-readiness for Agentverse (hosted mode)
+
+**(a) Addresses come from the platform.** Hosted Agentverse assigns each agent's seed and address itself and **ignores `Agent(seed=...)`** — so `peers.py` must read real peer addresses from environment variables (`LC_ADDR_<NAME>`, set in the Agentverse deploy UI) instead of deriving them from the repo seed. Seed-derived addressing is the **local fallback only**.
+
+**(b) Globals die between invocations.** Hosted agents reset module state, so session state and pending approvals must live in **Agent Storage**, not memory: `ctx.storage.get()/set()`, keyed by sender/mission. Applies to `mission_control._sessions`, `gatekeeper._pending`, and `_decided`. Storage is JSON-only — write with `model.model_dump()`, read back with `Model.model_validate()`.
+
+**(c) Chat handler must match the current official Chat Protocol example:** read `msg.content` (not `text_content`); acknowledge every `ChatMessage` with `ChatAcknowledgement(timestamp=…, acknowledged_msg_id=msg.msg_id)`; build replies via a `create_text_chat()` helper; branch explicitly on `StartSessionContent` / `EndSessionContent` / `TextContent`; and register an `on_message(ChatAcknowledgement)` handler.
+
+**Bureau is not allowed in hosted agents** — `run_all.py` and `demo.py` are local rehearsal only. Deploy each agent individually: mailbox key → agentverse.ai → Connect.
+
+---
+
 ## Next hooks (deliberate seams)
 
 - **Payment Protocol**: replace the single `# ← PAYMENT SIMULATED` line in `gatekeeper._buy`.
 - **Interactive cards**: `ApprovalRequest.text` is already one-tap copy — render it as a card in ASI:One.
 - **Marketplace listing**: mission_control is the chat surface; list it after submission for the virtual-money trade.
+
+---
+
+## Submission readiness — the 6 PM checklist
+
+### Built vs bought (README + Crewbase)
+
+| Piece | Built/Bought | Does in the demo |
+|---|---|---|
+| mission_control · price_scout · local_scout · stacker · gatekeeper | **Built** — Team Frostbyte | the whole mission loop |
+| Acquisition 1 — product/price-search agent (builder A) | **Bought** | live quotes land in the Hunt beat via `price_scout` |
+| Acquisition 2 — deals/coupons/cashback agent (builder B) | **Bought** | verified discounts stack in the Stack beat via `stacker` |
+| Acquisition 3 — payment or notify agent (builder A or C) | **Bought** | the buy fires through it in `gatekeeper._buy` / receipt pings mid-demo |
+
+Rule: each acquisition replaces one deliberate seam — one function call, visible on stage, credited by name + agent address. Three buys, two-plus builders, zero vaporware.
+
+### README credits block (fill and paste)
+
+```
+## Credits
+Built by Team Frostbyte — mission_control, price_scout, local_scout, stacker, gatekeeper.
+
+Marketplace acquisitions:
+- <agent name> by <builder> — <what it does in our demo> — `agent1q...`
+- <agent name> by <builder> — <what it does in our demo> — `agent1q...`
+- <agent name> by <builder> — <what it does in our demo> — `agent1q...`
+```
+
+### Two-sentence summary (submission field)
+
+> LastCall is a gift-buying agent swarm: hand it a list, a budget, and a deadline, and five coordinated agents hunt every aisle — big box, online, and the off-price rack — stack every discount, and buy within policy, asking a human only when the rules demand it. When the perfect gift can't make Christmas, it finds a stand-in that passes every gate and offers one-tap "Buy this instead" — so the mission always ends 5/5 under the tree.
+
+**Track: Build a Startup.**
+
+### Demo video shot list (2–3 min, Mission Board does the heavy lifting)
+
+1. 0:00–0:20 — the problem: last-minute gifts, dead deadlines, blown budgets → thesis line
+2. 0:20–0:50 — Run the mission: brief → hunt → stack (true-price math on screen)
+3. 0:50–1:20 — the two human moments: the ask, then "Buy this instead"
+4. 1:20–1:50 — the report: 5/5 under the tree, receipts attached
+5. 1:50–2:30 — Agentverse: five agents live + the three acquisitions firing, credits in README
+6. 2:30–2:50 — close: "You grade the mission, not the chat."
+
+### The three boxes — deploy · publish · buy
+
+**BOX 1 — DEPLOY 3 of yours on Agentverse.** No new building: the five agents already exist in the repo. `python run_all.py` → copy each mailbox key → agentverse.ai → Agent → Connect. Strongest trio: **mission_control + price_scout + gatekeeper** (chat surface · hunt · buy). Paste the real `agent1q...` addresses into the README.
+
+**BOX 2 — PUBLISH 1 of yours on the marketplace.** Ship **stacker** as *True Price Calculator* — self-contained, genuinely reusable. Its own checkbox; does NOT count toward the three buys.
+
+**BOX 3 — BUY 3 from other builders.** Spend the 100 virtual credits on three marketplace creations by other people, at least 2 different builders. Wire each into a seam — one call each, visible on stage, credited by name + address.
+
+### Order of operations
+
+1. `python run_all.py` → mailbox keys → agentverse.ai → Connect → 3+ agents live, addresses in README.
+2. Publish **stacker** as *True Price Calculator*.
+3. Buy the 3 acquisitions (2+ builders); wire each into its seam — one call each, keep it thin.
+4. Re-run `demo.py`, then record the Mission Board on auto-pilot as the backup take.
+5. Crewbase submission: built-vs-bought table, credits, repo, video, agent addresses.
+6. **Only if Runware is confirmed AND the core is green**: a labeled AI-generated gift-reveal card for the substituted gift — captioned "AI-generated reveal — not retailer proof." Generated media is never evidence; skip it if it risks the clock.

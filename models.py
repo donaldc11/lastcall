@@ -56,6 +56,8 @@ class Quote(BaseModel):
     in_stock: bool = True
     source: Literal["serpapi", "ebay", "bestbuy", "places", "fixture"]
     is_substitute: bool = False        # True when born from a rescue
+    live: bool = False                 # True = live source · False = fixture
+    fetched_at: Optional[str] = None   # ISO timestamp — required on live quotes
 
 # ---------- wire messages ----------
 
@@ -73,11 +75,14 @@ class QuoteBatch(BaseModel):
 class StackRequest(BaseModel):
     mission_id: str
     quotes: list[Quote]
+    policy: Policy                      # the ACTIVE mission's policy — never a module default
+    allocations: dict[str, float]       # per-item allocation from the same mission
 
 class Decision(BaseModel):
     quote: Quote
     true_price: float
     saved_vs_sticker: float
+    saved_vs_field: float = 0.0        # vs the best deal we beat — one source of truth
     status: Literal["auto_buy", "ask", "rescue", "vetoed", "blocked"]
     reasons: list[str] = []
     trace: list[str] = []
@@ -90,6 +95,7 @@ class ExecuteRequest(BaseModel):
     mission_id: str
     picks: list[Decision]              # best per item, post-ranking
     policy: Policy
+    allocations: dict[str, float] = {} # item_id → allocation, from the ACTIVE mission
 
 class Purchase(BaseModel):
     item_id: str
@@ -97,6 +103,7 @@ class Purchase(BaseModel):
     retailer: str
     true_price: float
     saved_vs_sticker: float
+    saved_vs_field: float = 0.0
     state: Literal["cart", "confirmed", "paid", "receipt", "cancelled"]
     cancelable_until: Optional[datetime] = None
     paid_at: Optional[datetime] = None
