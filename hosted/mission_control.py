@@ -1,7 +1,9 @@
 import json
 from asyncio import sleep
 import re
+import os
 from datetime import date, datetime, timedelta, timezone
+from typing import Optional
 from time import time
 from uuid import uuid4
 from pydantic.v1 import Field
@@ -215,6 +217,116 @@ _DEMO_STARTERS = (
 )
 
 
+_RELEASE_LATEST_KEY = "lastcall:release-check:v1:latest-verified-demo"
+_MEMORY_STORE_ADDRESS = "agent1qf27njpy06ug2t204404a27wkdz4ltwdtht0qfqnar555axygwrz6a2pu8h"
+_RELEASE_CREATORS = {
+    "market": ("Market Scout: your 3 hackathon purchases, picked from your profile", "danny"),
+    "benchmark": ("Benchmark: test your AI agent and find what breaks before buyers do", "alistairbowieclark"),
+    "memory": ("Memory Store: trustworthy memory with corrections + confidence", "jasimarshad"),
+}
+
+
+class AddEvent(Model):
+    request_id: str
+    text: str
+    source: str = "user_said"
+    confidence: str = "high"
+    who: Optional[str] = None
+    event_type: Optional[str] = None
+
+
+class EventAck(Model):
+    request_id: str
+    message: str
+
+
+_MEMO_ID = re.compile(r"^lastcall-qa-[a-f0-9]{12}$")
+_SYNTHETIC_SAFE = ("budget", "deadline", "quote", "approval", "fixture", "scenario", "help", "status", "rescue", "simulation")
+_SENSITIVE_MARKERS = re.compile(r"(?:https?://\S*?[?&](?:token|key|secret|sig)=|\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b\d{3}[-.]\d{2}[-.]\d{4}\b)", re.I)
+
+
+def _release_text(value, n):
+    if not isinstance(value, str):
+        raise ValueError("Expected synthetic text.")
+    clean = " ".join(value.split())
+    if not clean or len(clean) > n or _SENSITIVE_MARKERS.search(clean):
+        raise ValueError("Use short synthetic evidence without contact details or credentials.")
+    return clean
+
+
+def _release_key(run_id: str) -> str:
+    return f"lastcall:release-check:v1:{run_id}"
+
+
+def _release_owner_key(sender: str) -> str:
+    return f"lastcall:release-check:v1:sender:{sender}"
+
+
+def _release_operators() -> set:
+    return {item.strip() for item in os.environ.get("LC_RELEASE_OPERATORS", "").split(",") if item.strip()}
+
+
+def _review_release(raw: str) -> dict:
+    if len(raw) > 3700:
+        raise ValueError("The evidence card is too long.")
+    try:
+        card = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("The evidence card is not valid JSON.") from None
+    if not isinstance(card, dict) or set(card) != {"market", "benchmark"}:
+        raise ValueError("Include Market Scout and Benchmark evidence only. Mission Control calls Memory Store.")
+    trace = {}
+    for role in ("market", "benchmark"):
+        row = card.get(role)
+        if not isinstance(row, dict) or (row.get("title"), row.get("creator")) != _RELEASE_CREATORS[role]:
+            raise ValueError("A title or creator does not match an acquired listing.")
+        trace[role] = row
+    case = _release_text(trace["market"].get("suggested_case"), 220)
+    if not any(w in case.lower() for w in _SYNTHETIC_SAFE):
+        raise ValueError("Only a normal functional LastCall scenario can be imported.")
+    if trace["benchmark"].get("tested_case") != case:
+        raise ValueError("Benchmark did not exercise the selected Market Scout case.")
+    verdict = trace["benchmark"].get("verdict")
+    if verdict not in ("pass", "fail", "inconclusive"):
+        raise ValueError("Enter the observed Benchmark verdict.")
+    return {"case": case, "verdict": verdict, "result": _release_text(trace["benchmark"].get("result"), 300)}
+
+
+def _release_summary(run_id: str, record: dict) -> str:
+    m = _RELEASE_CREATORS["market"][1]
+    b = _RELEASE_CREATORS["benchmark"][1]
+    z = _RELEASE_CREATORS["memory"][1]
+    ack = record.get("memory_ack")
+    if not ack:
+        decision = "HOLD: no Memory Store acknowledgment yet. Type RELEASE STATUS to check."
+    elif record["verdict"] != "pass":
+        decision = "HOLD: Benchmark did not pass the selected case. Review its finding before release."
+    else:
+        decision = "READY FOR HUMAN REVIEW: case passed and the synthetic result was recorded. Nothing is released automatically."
+    return (f"LastCall release check {run_id}\n"
+            f"Market Scout ({m}), case selected by the operator: {record['case']}\n"
+            f"Benchmark ({b}), operator imported {record['verdict'].upper()}: {record['result']}\n"
+            f"Memory Store ({z}): {'acknowledged this synthetic run' if ack else 'unconfirmed'}\n"
+            f"{decision}")
+
+
+@agent.on_message(model=EventAck)
+async def _on_release_memory_ack(ctx: Context, sender: str, msg: EventAck):
+    if sender != _MEMORY_STORE_ADDRESS or not _MEMO_ID.fullmatch(msg.request_id):
+        return
+    key = _release_key(msg.request_id)
+    record = ctx.storage.get(key)
+    if not isinstance(record, dict) or record.get("memory_ack"):
+        return
+    # Do not echo or retain the shared-book agent's other contents.
+    message = " ".join(msg.message.strip().lower().split())
+    if not message.startswith(("got it. i'll remember that (", "logged", "recorded", "remembered")):
+        return
+    record["memory_ack"] = True
+    ctx.storage.set(key, record)
+    ctx.storage.set(_RELEASE_LATEST_KEY, msg.request_id)
+
+
 def _normalize_chat_text(text: str) -> str:
     # The ASI:One composer auto-prefixes messages to an agent with its own mention.
     # Strip only this agent's exact address, never a different recipient's mention.
@@ -239,6 +351,42 @@ async def on_user(ctx: Context, sender: str, msg: ChatMessage):
     current = ctx.storage.get(_sender_key(sender))
     st = _load(ctx, current) if current else None
     word = text.lower().strip(" !.?")
+    if word in ("release status", "lastcall release status"):
+        run_id = ctx.storage.get(_release_owner_key(sender))
+        if not run_id and sender in _release_operators():
+            run_id = ctx.storage.get(_RELEASE_LATEST_KEY)
+        record = ctx.storage.get(_release_key(run_id)) if run_id else None
+        answer = _release_summary(run_id, record) if record else "No imported release check in this chat."
+        await ctx.send(sender, _reply(answer))
+        await ctx.send(sender, ack)
+        return
+    if text.lower().startswith("release check:"):
+        if sender not in _release_operators():
+            await ctx.send(sender, _reply("Only the demo operator can import release evidence."))
+            await ctx.send(sender, ack)
+            return
+        try:
+            record = _review_release(text.split(":", 1)[1].strip())
+        except ValueError as e:
+            await ctx.send(sender, _reply(str(e)))
+            await ctx.send(sender, ack)
+            return
+        previous = ctx.storage.get(_release_owner_key(sender))
+        stored = ctx.storage.get(_release_key(previous)) if previous else None
+        if isinstance(stored, dict) and all(stored.get(k) == v for k, v in record.items()):
+            await ctx.send(sender, _reply(_release_summary(previous, stored)))
+            await ctx.send(sender, ack)
+            return
+        run_id = "lastcall-qa-" + uuid4().hex[:12]
+        ctx.storage.set(_release_key(run_id), record)
+        ctx.storage.set(_release_owner_key(sender), run_id)
+        flag = record["verdict"]
+        await ctx.send(_MEMORY_STORE_ADDRESS, AddEvent(request_id=run_id,
+                       text=f"Synthetic LastCall release-check outcome {run_id}: functional QA {flag}.",
+                       source="user_confirmed", event_type="lastcall_release_check"))
+        await ctx.send(sender, _reply(_release_summary(run_id, record)))
+        await ctx.send(sender, ack)
+        return
     if word in ("hello", "hi", "hey", "help", "menu", "lastcall help", "what can you do", "help me get started"):
         await ctx.send(sender, _reply(_WELCOME))
         await ctx.send(sender, ack)
